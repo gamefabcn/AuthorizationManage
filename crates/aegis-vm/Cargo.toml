@@ -1,0 +1,9 @@
+[package]
+name = "aegis-vm"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aegis-common = { path = "../aegis-common" }
+iced-x86 = "1.21"
+rand = "0.8"

@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aegis-common",
+    "crates/aegis-pe",
+    "crates/aegis-vm",
+    "crates/aegis-cli",
+    "crates/aegis-sdk",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+tests/fixtures/bin/
+**/*.exe
+**/*.dll
+**/*.bin
+.DS_Store
