@@ -1,0 +1,16 @@
+# Production HTTPS reverse proxy for aegis-server (automatic Let's Encrypt TLS)
+# Replace auth.example.com with your real domain pointing to this server.
+
+auth.example.com {
+    encode gzip zstd
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        -Server
+    }
+
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+    }
+}

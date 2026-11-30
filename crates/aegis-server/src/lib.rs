@@ -1,11 +1,16 @@
 pub mod api;
 pub mod db;
+pub mod security;
 
 #[cfg(test)]
 mod tests {
-    use super::api::{build_router, AppState};
+    use super::api::{build_router, build_router_with_rate_limit, AppState};
     use super::db::AuthStore;
-    use aegis_license::{HardwareSignals, Hwid, LicenseError, LicenseVerifier, SignedCrl, VendorKeyPair};
+    use super::security::RateLimitConfig;
+    use aegis_license::{
+        parse_nonce_16, HardwareSignals, Hwid, LicenseError, LicenseVerifier, SignedCrl,
+        SignedReceipt, VendorKeyPair,
+    };
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
@@ -283,6 +288,121 @@ mod tests {
             let body = resp.into_body().collect().await.unwrap().to_bytes();
             let text = String::from_utf8(body.to_vec()).unwrap();
             assert!(text.contains(needle), "missing {} in {}", needle, uri);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_signed_receipt_and_online_vm_key_delivery() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let kp = Arc::new(VendorKeyPair::generate());
+        let pub_bytes = kp.public_key_bytes();
+        let admin_tok = "admin-secret";
+        let app = build_router(AppState {
+            store,
+            keypair: kp,
+            admin_token: Arc::new(admin_tok.into()),
+        });
+
+        let vm_key_hex = "00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f";
+        let (st, _) = send_json(
+            &app,
+            "PUT",
+            "/api/v1/admin/products/com.acme.vm.x64/vm-key",
+            Some(admin_tok),
+            Some(json!({ "vm_key": vm_key_hex })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, issued) = send_json(
+            &app,
+            "POST",
+            "/api/v1/admin/licenses",
+            Some(admin_tok),
+            Some(json!({
+                "product_id": "com.acme.vm.x64",
+                "licensee": "VM Customer",
+                "days": 30,
+                "max_seats": 1,
+                "features": 15
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let armored = issued["armored_license"].as_str().unwrap().to_owned();
+
+        let hw_str = fake_hwid("vm-pc-1");
+        let hw_bytes = Hwid::parse_hex(&hw_str).unwrap().0;
+        let nonce_hex = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let nonce_bytes = parse_nonce_16(nonce_hex).unwrap();
+
+        let (st, act) = send_json(
+            &app,
+            "POST",
+            "/api/v1/client/activate",
+            None,
+            Some(json!({
+                "product_id": "com.acme.vm.x64",
+                "armored_license": armored,
+                "hwid": hw_str,
+                "machine_name": "WIN11-VM-HOST",
+                "client_nonce": nonce_hex
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(act["has_vm_key"], true);
+
+        let receipt_b64 = act["signed_receipt"].as_str().unwrap();
+        let receipt = SignedReceipt::from_base64(receipt_b64).expect("decode receipt failed");
+        let verified = receipt
+            .verify(&pub_bytes, "com.acme.vm.x64", &hw_bytes, &nonce_bytes, None)
+            .expect("Ed25519 receipt verification failed");
+        let recovered = verified.unmask_vm_key().expect("missing VM key in receipt");
+        let recovered_hex: String = recovered.iter().map(|b| format!("{:02x}", b)).collect();
+        assert_eq!(recovered_hex, vm_key_hex);
+    }
+
+    #[tokio::test]
+    async fn test_rate_limiting_and_security_headers() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let app = build_router_with_rate_limit(
+            AppState {
+                store,
+                keypair: Arc::new(VendorKeyPair::generate()),
+                admin_token: Arc::new("tok".into()),
+            },
+            RateLimitConfig {
+                window: std::time::Duration::from_secs(60),
+                admin_max_requests: 2,
+                client_max_requests: 10,
+            },
+        );
+
+        // First 2 admin requests hit handler (401 unauthorized), 3rd is rate-limited (429)
+        for expected in [
+            StatusCode::UNAUTHORIZED,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/admin/licenses")
+                        .header("x-forwarded-for", "203.0.113.10")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected);
+            assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+            assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+            assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+            if expected == StatusCode::TOO_MANY_REQUESTS {
+                assert!(resp.headers().get("retry-after").is_some());
+            }
         }
     }
 }

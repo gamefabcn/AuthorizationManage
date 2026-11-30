@@ -281,23 +281,28 @@ cargo run --release -p aegis-cli -- inspect dist/win64/aegis_license.dll --json 
 | `GET /` | 公开 | Web 管理控制台首页 |
 | `GET /health` | 公开 | 服务端健康状态、权威时间戳、Ed25519 公钥（Base64）与当前 CRL 序号 |
 | `GET /api/v1/crl` | 公开 | 获取最新 Ed25519 签名吊销列表（`ACR1` PEM） |
-| `POST /api/v1/client/activate` | 验签 | 客户端激活设备席位（强制校验 `max_seats`） |
-| `POST /api/v1/client/heartbeat` | 验签 | 客户端定时心跳校验（刷新在线时间、检查过期与吊销状态） |
+| `POST /api/v1/client/activate` | 验签 | 客户端激活设备席位（支持 `client_nonce`，返回 Ed25519 `signed_receipt` 与会话绑定 `.avm` 密钥） |
+| `POST /api/v1/client/heartbeat` | 验签 | 客户端定时心跳校验（刷新在线时间、签发新 `signed_receipt` 短期租约） |
 | `POST /api/v1/client/deactivate` | 验签 | 客户端主动释放设备席位，用于换机迁移 |
 | `POST /api/v1/admin/licenses` | Bearer | 签发并持久化新的 Ed25519 签名授权 |
 | `GET /api/v1/admin/licenses` | Bearer | 查询所有已签发授权及当前激活席位数 |
 | `GET /api/v1/admin/licenses/:id` | Bearer | 查看授权详情、已激活设备列表与审计日志 |
 | `POST /api/v1/admin/licenses/:id/revoke` | Bearer | 吊销授权并自动递增 Signed CRL 序号 |
 | `DELETE /api/v1/admin/licenses/:id/activations/:hwid` | Bearer | 管理员强制解绑指定设备席位 |
+| `PUT /api/v1/admin/products/:product_id/vm-key` | Bearer | 注册或轮换指定产品的 32 字节 `.avm` 核心算法解密密钥（按会话掩码下发） |
+| `GET /api/v1/admin/products` | Bearer | 列出已配置在线 `.avm` 密钥托管的产品列表（不回显明文密钥） |
 
 ---
 
 ## 9. 生产安全建议与常见问题
 
 1. **私钥保管**：`vendor_private.key` 仅允许存放在离线签发机或受控的 `aegis-server` 宿主机（权限 `0600`），**绝对不要**提交到 Git 仓库或打包进客户端安装包（`.gitignore` 已默认屏蔽 `*.key`、`*.db`、`*.lic`、`.env`）。
-2. **公网部署 HTTPS**：生产环境建议在 `aegis-server` 前挂载 Nginx / Caddy 反向代理启用 TLS（HTTPS），避免 `AEGIS_ADMIN_TOKEN` 明文传输。
-3. **防止客户端改系统时间绕过过期**：
-   - 在线模式：客户端定期调用 `/api/v1/client/heartbeat`，由服务端使用权威时间校验。
-   - 离线模式：客户端在本地持久化记录每次运行见过的最大时间戳 `last_seen_unix`，传入 `aegis_verify_license(..., last_seen_unix, ...)`，若检测到系统时间回拨将直接返回 `AEGIS_LIC_ERR_CLOCK_ROLLBACK (-7)`。
-4. **防止离线 CRL 降级**：客户端应本地持久化已接受过的最大 CRL `sequence`，验证新 CRL 时传入 `min_sequence`，阻止攻击者用旧版未吊销的 CRL 覆盖新版。
-5. **自定义指令扩展**：若 `vm-compile` 提示某条 x64 指令暂未支持，可查看报错中的指令名，在 [`crates/aegis-common/src/vm_isa.rs`](crates/aegis-common/src/vm_isa.rs) 与 [`crates/aegis-vm/src/lifter.rs`](crates/aegis-vm/src/lifter.rs) 中按现有模式增量补充。
+2. **公网部署 HTTPS 与内置防爆破**：`aegis-server` 已内置滑动窗口按 IP 限流（管理端与客户端分级配额，超限返回 `429`）和全套安全响应头（`CSP` / `X-Frame-Options: DENY` / `nosniff` / `Cache-Control: no-store`）；公网部署请配合 [`deploy/Caddyfile`](deploy/Caddyfile) 自动启用 Let's Encrypt HTTPS 与 HSTS。
+3. **防本地假服务端与 Patch 跳过（Challenge-Response + 在线密钥下发）**：
+   - 客户端每次 `activate` / `heartbeat` 应发送随机 16 字节 `client_nonce`，并调用 `aegis_verify_receipt` 用内置公钥验签服务端返回的 `signed_receipt`（`ARC1`）。
+   - 将 `.avm` 算法密钥托管在服务端（`PUT /api/v1/admin/products/:product_id/vm-key`），客户端本地不存密钥，仅在回执验签通过后于内存中解掩码拿到 32 字节密钥运行 `aegis_vm_run_u64`，彻底消除简单 Patch 跳转绕过。
+4. **防止客户端改系统时间绕过过期**：
+   - 在线模式：以 `signed_receipt` 中的服务端权威时间与短期租约 `lease_expires_at` 为准。
+   - 离线模式：客户端持久化记录每次运行见过的最大时间戳 `last_seen_unix`，传入 `aegis_verify_license(..., last_seen_unix, ...)`，若检测到系统时间回拨将返回 `AEGIS_LIC_ERR_CLOCK_ROLLBACK (-7)`。
+5. **防止离线 CRL 降级**：客户端持久化已接受过的最大 CRL `sequence`，验证新 CRL 时传入 `min_sequence`。
+6. **自定义指令扩展**：若 `vm-compile` 提示某条 x64 指令暂未支持，可在 [`crates/aegis-common/src/vm_isa.rs`](crates/aegis-common/src/vm_isa.rs) 与 [`crates/aegis-vm/src/lifter.rs`](crates/aegis-vm/src/lifter.rs) 中按现有模式增量补充。

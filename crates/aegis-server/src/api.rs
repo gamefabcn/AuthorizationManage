@@ -1,14 +1,20 @@
 //! Axum HTTP REST API for online license issuance, seat activation, heartbeat, revocation, and Signed CRL distribution.
 
-use crate::db::{ActivationRecord, AuditLogRecord, AuthStore, LicenseRecord, StoreError};
+use crate::db::{
+    ActivationRecord, AuditLogRecord, AuthStore, LicenseRecord, ProductKeyRecord, StoreError,
+};
+use crate::security::{
+    rate_limit_middleware, security_headers_middleware, RateLimitConfig, RateLimiter,
+};
 use aegis_license::{
-    current_unix_timestamp, Hwid, LicenseError, LicensePayload, LicenseVerifier, VendorKeyPair,
-    LICENSE_VERSION,
+    current_unix_timestamp, decode_key_32, parse_nonce_16, Hwid, LicenseError, LicensePayload,
+    LicenseVerifier, VendorKeyPair, LICENSE_VERSION,
 };
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -16,6 +22,7 @@ use std::sync::Arc;
 const WEB_INDEX_HTML: &str = include_str!("../web/index.html");
 const WEB_STYLES_CSS: &str = include_str!("../web/styles.css");
 const WEB_APP_JS: &str = include_str!("../web/app.js");
+const DEFAULT_LEASE_SECONDS: u64 = 3_600; // 1-hour signed online lease
 
 #[derive(Clone)]
 pub struct AppState {
@@ -25,6 +32,12 @@ pub struct AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_rate_limit(state, RateLimitConfig::default())
+}
+
+pub fn build_router_with_rate_limit(state: AppState, rate_limit: RateLimitConfig) -> Router {
+    let limiter = RateLimiter::new(rate_limit);
+
     Router::new()
         // Embedded Web Admin Console
         .route("/", get(serve_index))
@@ -37,14 +50,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/client/heartbeat", post(client_heartbeat))
         .route("/api/v1/client/deactivate", post(client_deactivate))
         // Admin endpoints (Bearer token protected)
-        .route("/api/v1/admin/licenses", post(admin_issue_license).get(admin_list_licenses))
+        .route(
+            "/api/v1/admin/licenses",
+            post(admin_issue_license).get(admin_list_licenses),
+        )
         .route("/api/v1/admin/licenses/:id", get(admin_get_license))
         .route("/api/v1/admin/licenses/:id/revoke", post(admin_revoke_license))
         .route(
             "/api/v1/admin/licenses/:id/activations/:hwid",
             delete(admin_deactivate_seat),
         )
+        .route("/api/v1/admin/products", get(admin_list_products))
+        .route(
+            "/api/v1/admin/products/:product_id/vm-key",
+            put(admin_set_product_vm_key),
+        )
         .with_state(state)
+        .layer(middleware::from_fn_with_state(limiter, rate_limit_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
 }
 
 async fn serve_index() -> Html<&'static str> {
@@ -421,6 +444,46 @@ async fn admin_deactivate_seat(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct SetVmKeyRequest {
+    /// 32-byte ChaCha20 `.avm` key in 64-char hex or Base64
+    vm_key: String,
+}
+
+#[derive(Serialize)]
+struct SetVmKeyResponse {
+    product_id: String,
+    configured: bool,
+    updated_at: u64,
+}
+
+async fn admin_set_product_vm_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(product_id): Path<String>,
+    Json(req): Json<SetVmKeyRequest>,
+) -> Result<Json<SetVmKeyResponse>, ApiError> {
+    require_admin(&headers, &state.admin_token)?;
+    let key_bytes = decode_key_32(&req.vm_key)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_VM_KEY", e))?;
+    let hex: String = key_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    let now = current_unix_timestamp();
+    state.store.upsert_product_vm_key(&product_id, &hex, now)?;
+    Ok(Json(SetVmKeyResponse {
+        product_id,
+        configured: true,
+        updated_at: now,
+    }))
+}
+
+async fn admin_list_products(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ProductKeyRecord>>, ApiError> {
+    require_admin(&headers, &state.admin_token)?;
+    Ok(Json(state.store.list_product_keys()?))
+}
+
 // ---------- Client Runtime Endpoints ----------
 
 #[derive(Deserialize)]
@@ -430,6 +493,9 @@ struct ClientActivateRequest {
     hwid: String,
     #[serde(default)]
     machine_name: String,
+    /// Fresh 16-byte random hex nonce for Challenge-Response SignedReceipt verification
+    #[serde(default)]
+    client_nonce: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -442,6 +508,25 @@ struct ClientLicenseStatusResponse {
     max_seats: u32,
     expires_at: u64,
     server_time: u64,
+    lease_expires_at: u64,
+    has_vm_key: bool,
+    /// Ed25519-signed Challenge-Response receipt (`ARC1` Base64)
+    signed_receipt: String,
+}
+
+fn parse_optional_nonce(nonce_opt: &Option<String>) -> Result<[u8; 16], ApiError> {
+    match nonce_opt {
+        Some(s) if !s.trim().is_empty() => parse_nonce_16(s)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_NONCE", e)),
+        _ => Ok([0u8; 16]),
+    }
+}
+
+fn load_product_vm_key(store: &AuthStore, product_id: &str) -> Result<Option<[u8; 32]>, ApiError> {
+    match store.get_product_vm_key(product_id)? {
+        Some(hex) => Ok(decode_key_32(&hex).ok()),
+        None => Ok(None),
+    }
 }
 
 async fn client_activate(
@@ -450,6 +535,7 @@ async fn client_activate(
 ) -> Result<Json<ClientLicenseStatusResponse>, ApiError> {
     let hwid = Hwid::parse_hex(&req.hwid)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_HWID", e))?;
+    let client_nonce = parse_optional_nonce(&req.client_nonce)?;
     let now = current_unix_timestamp();
     let (_, revoked_ids) = state.store.get_crl_state()?;
 
@@ -459,7 +545,6 @@ async fn client_activate(
         .with_revoked_ids(revoked_ids)
         .verify_armored(&req.armored_license)?;
 
-    // Ensure license is tracked in DB (supports licenses issued via this server)
     let Some(record) = state.store.get_license(payload.license_id)? else {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -483,6 +568,19 @@ async fn client_activate(
         now,
     )?;
 
+    let lease_expires_at = compute_lease_expiry(now, payload.expires_at);
+    let vm_key = load_product_vm_key(&state.store, &payload.product_id)?;
+    let receipt = state.keypair.issue_receipt(
+        payload.license_id,
+        payload.product_id.clone(),
+        hwid.0,
+        payload.features,
+        now,
+        lease_expires_at,
+        client_nonce,
+        vm_key,
+    );
+
     Ok(Json(ClientLicenseStatusResponse {
         valid: true,
         license_id: payload.license_id,
@@ -492,6 +590,9 @@ async fn client_activate(
         max_seats: payload.max_seats,
         expires_at: payload.expires_at,
         server_time: now,
+        lease_expires_at,
+        has_vm_key: vm_key.is_some(),
+        signed_receipt: receipt.to_base64(),
     }))
 }
 
@@ -500,6 +601,8 @@ struct ClientHeartbeatRequest {
     product_id: String,
     armored_license: String,
     hwid: String,
+    #[serde(default)]
+    client_nonce: Option<String>,
 }
 
 async fn client_heartbeat(
@@ -508,6 +611,7 @@ async fn client_heartbeat(
 ) -> Result<Json<ClientLicenseStatusResponse>, ApiError> {
     let hwid = Hwid::parse_hex(&req.hwid)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_HWID", e))?;
+    let client_nonce = parse_optional_nonce(&req.client_nonce)?;
     let now = current_unix_timestamp();
     let (_, revoked_ids) = state.store.get_crl_state()?;
 
@@ -522,6 +626,19 @@ async fn client_heartbeat(
         .store
         .heartbeat_seat(payload.license_id, &hwid_norm, now)?;
 
+    let lease_expires_at = compute_lease_expiry(now, payload.expires_at);
+    let vm_key = load_product_vm_key(&state.store, &payload.product_id)?;
+    let receipt = state.keypair.issue_receipt(
+        payload.license_id,
+        payload.product_id.clone(),
+        hwid.0,
+        payload.features,
+        now,
+        lease_expires_at,
+        client_nonce,
+        vm_key,
+    );
+
     Ok(Json(ClientLicenseStatusResponse {
         valid: true,
         license_id: payload.license_id,
@@ -531,7 +648,19 @@ async fn client_heartbeat(
         max_seats: payload.max_seats,
         expires_at: payload.expires_at,
         server_time: now,
+        lease_expires_at,
+        has_vm_key: vm_key.is_some(),
+        signed_receipt: receipt.to_base64(),
     }))
+}
+
+fn compute_lease_expiry(now: u64, license_expires_at: u64) -> u64 {
+    let candidate = now.saturating_add(DEFAULT_LEASE_SECONDS);
+    if license_expires_at != 0 && license_expires_at < candidate {
+        license_expires_at
+    } else {
+        candidate
+    }
 }
 
 async fn client_deactivate(
@@ -542,7 +671,6 @@ async fn client_deactivate(
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_HWID", e))?;
     let now = current_unix_timestamp();
 
-    // Cryptographically verify license ownership before allowing self-deactivation
     let payload = LicenseVerifier::new(state.keypair.public_key_bytes(), &req.product_id)
         .with_expected_hwid(hwid)
         .with_current_time(now)

@@ -415,6 +415,14 @@
       .join('');
   }
 
+  function randomNonce16() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+
   async function runSimulator(endpoint) {
     const product_id = $('sim-product').value.trim();
     const hwid = $('sim-hwid').value.trim();
@@ -424,9 +432,12 @@
       toast('请先填写 Product ID、HWID 和 Armored License', true);
       return;
     }
+    const client_nonce = randomNonce16();
     const body =
       endpoint === 'activate'
-        ? { product_id, armored_license, hwid, machine_name }
+        ? { product_id, armored_license, hwid, machine_name, client_nonce }
+        : endpoint === 'heartbeat'
+        ? { product_id, armored_license, hwid, client_nonce }
         : { product_id, armored_license, hwid };
     try {
       const res = await apiFetch(`/api/v1/client/${endpoint}`, { method: 'POST', body });

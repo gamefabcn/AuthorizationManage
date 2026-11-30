@@ -18,6 +18,8 @@ extern "C" {
 #define AEGIS_LIC_ERR_HWID           -8
 #define AEGIS_LIC_ERR_REVOKED        -9
 #define AEGIS_LIC_ERR_FEATURES       -10
+#define AEGIS_LIC_ERR_NONCE          -11
+#define AEGIS_LIC_ERR_LEASE_EXPIRED  -12
 
 typedef struct AegisLicenseInfoC {
     uint64_t license_id;
@@ -36,14 +38,6 @@ int32_t aegis_get_local_hwid(uint8_t out_hwid_32[32]);
 /**
  * Verifies an armored UTF-8 Aegis License string against the embedded 32-byte Ed25519
  * public key and product identifier.
- *
- * @param pubkey_32         32-byte Ed25519 public key.
- * @param product_id        NUL-terminated UTF-8 product ID.
- * @param armored_license   NUL-terminated armored or Base64 license text.
- * @param required_features Bitmask of feature flags that must be enabled (0 = none required).
- * @param last_seen_unix    High-water Unix timestamp for anti-clock-rollback (0 = disabled).
- * @param out_info          Optional output struct receiving verified license metadata.
- * @return AEGIS_LIC_OK (0) on success, or negative AEGIS_LIC_ERR_* code on failure.
  */
 int32_t aegis_verify_license(
     const uint8_t pubkey_32[32],
@@ -52,6 +46,22 @@ int32_t aegis_verify_license(
     uint64_t required_features,
     uint64_t last_seen_unix,
     AegisLicenseInfoC *out_info
+);
+
+/**
+ * Verifies a Base64 online Challenge-Response SignedReceipt (`ARC1`) returned by aegis-server.
+ * Prevents local fake servers and replay attacks, and optionally unmasks the session-bound
+ * 32-byte `.avm` decryption key into `out_vm_key_32` (`*out_has_vm_key = 1`).
+ */
+int32_t aegis_verify_receipt(
+    const uint8_t pubkey_32[32],
+    const char *product_id,
+    const char *receipt_base64,
+    const uint8_t expected_nonce_16[16],
+    uint64_t *out_features,
+    uint64_t *out_lease_expires,
+    uint8_t out_vm_key_32[32],
+    int32_t *out_has_vm_key
 );
 
 #ifdef __cplusplus

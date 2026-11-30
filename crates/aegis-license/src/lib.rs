@@ -2,11 +2,13 @@ pub mod crl;
 pub mod ffi;
 pub mod format;
 pub mod hwid;
+pub mod receipt;
 pub mod verifier;
 
 pub use crl::{CrlError, CrlPayload, SignedCrl, CRL_VERSION};
 pub use format::{CodecError, LicensePayload, SignedLicense, LICENSE_VERSION};
 pub use hwid::{collect_local_hwid, collect_local_signals, HardwareSignals, Hwid};
+pub use receipt::{parse_nonce_16, ReceiptError, ReceiptPayload, SignedReceipt, RECEIPT_VERSION};
 pub use verifier::{
     current_unix_timestamp, decode_key_32, LicenseError, LicenseVerifier, VendorKeyPair,
 };
@@ -191,5 +193,49 @@ mod tests {
             verifier.verify_signed(&signed_lic),
             Err(LicenseError::Revoked { license_id: 10001 })
         );
+    }
+
+    #[test]
+    fn test_signed_receipt_challenge_response_and_vm_key_delivery() {
+        let kp = VendorKeyPair::generate();
+        let pk = kp.public_key_bytes();
+        let hw = [0xABu8; 32];
+        let nonce = [0x11u8; 16];
+        let wrong_nonce = [0x22u8; 16];
+        let vm_key = [0x77u8; 32];
+
+        let receipt = kp.issue_receipt(
+            10001,
+            "com.acme.studio.x64".into(),
+            hw,
+            0x0F,
+            1_710_000_000,
+            1_710_003_600,
+            nonce,
+            Some(vm_key),
+        );
+        let b64 = receipt.to_base64();
+        let decoded = SignedReceipt::from_base64(&b64).expect("decode receipt failed");
+
+        // Masked bytes on wire must NOT equal plaintext vm_key
+        assert_ne!(decoded.payload.masked_vm_key.unwrap(), vm_key);
+
+        // Valid verification recovers exact plaintext vm_key
+        let verified = decoded
+            .verify(&pk, "com.acme.studio.x64", &hw, &nonce, Some(1_710_001_000))
+            .expect("valid receipt must verify");
+        assert_eq!(verified.unmask_vm_key(), Some(vm_key));
+
+        // Replay with wrong nonce rejected
+        assert_eq!(
+            decoded.verify(&pk, "com.acme.studio.x64", &hw, &wrong_nonce, Some(1_710_001_000)),
+            Err(ReceiptError::NonceMismatch)
+        );
+
+        // Expired lease rejected
+        assert!(matches!(
+            decoded.verify(&pk, "com.acme.studio.x64", &hw, &nonce, Some(1_710_005_000)),
+            Err(ReceiptError::LeaseExpired { .. })
+        ));
     }
 }

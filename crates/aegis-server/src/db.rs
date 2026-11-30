@@ -45,6 +45,12 @@ pub struct AuditLogRecord {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct ProductKeyRecord {
+    pub product_id: String,
+    pub updated_at: u64,
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Sql(rusqlite::Error),
@@ -133,6 +139,12 @@ impl AuthStore {
                 last_heartbeat INTEGER NOT NULL,
                 UNIQUE(license_id, hwid),
                 FOREIGN KEY(license_id) REFERENCES licenses(license_id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS product_keys (
+                product_id TEXT PRIMARY KEY,
+                vm_key_hex TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS audit_logs (
@@ -433,6 +445,59 @@ impl AuthStore {
                 license_id: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
                 hwid: r.get(4)?,
                 detail: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_product_vm_key(
+        &self,
+        product_id: &str,
+        vm_key_hex: &str,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO product_keys (product_id, vm_key_hex, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(product_id) DO UPDATE SET vm_key_hex = excluded.vm_key_hex, updated_at = excluded.updated_at",
+            params![product_id, vm_key_hex, now as i64],
+        )?;
+        write_audit(
+            &conn,
+            now,
+            "SET_VM_KEY",
+            None,
+            None,
+            &format!("product={}", product_id),
+        )?;
+        Ok(())
+    }
+
+    pub fn get_product_vm_key(&self, product_id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT vm_key_hex FROM product_keys WHERE product_id = ?1",
+                params![product_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+    }
+
+    pub fn list_product_keys(&self) -> Result<Vec<ProductKeyRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT product_id, updated_at FROM product_keys ORDER BY product_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ProductKeyRecord {
+                product_id: r.get(0)?,
+                updated_at: r.get::<_, i64>(1)? as u64,
             })
         })?;
         let mut out = Vec::new();

@@ -99,3 +99,80 @@ pub unsafe extern "C" fn aegis_verify_license(
         },
     }
 }
+
+pub const AEGIS_LIC_ERR_NONCE: i32 = -11;
+pub const AEGIS_LIC_ERR_LEASE_EXPIRED: i32 = -12;
+
+/// Verifies an online Base64 Challenge-Response `SignedReceipt` (`ARC1`) against `pubkey_32`,
+/// `product_id`, local machine HWID, and the client's 16-byte `expected_nonce_16`.
+/// If the server embedded a session-masked VM key and `out_vm_key_32` is non-null, writes the
+/// unmasked 32-byte `.avm` decryption key into `out_vm_key_32` and sets `*out_has_vm_key = 1`.
+///
+/// # Safety
+/// Pointer arguments must be valid for their documented sizes (`out_vm_key_32`, `out_has_vm_key`,
+/// `out_features`, and `out_lease_expires` may be null if unused).
+#[no_mangle]
+pub unsafe extern "C" fn aegis_verify_receipt(
+    pubkey_32: *const u8,
+    product_id: *const c_char,
+    receipt_base64: *const c_char,
+    expected_nonce_16: *const u8,
+    out_features: *mut u64,
+    out_lease_expires: *mut u64,
+    out_vm_key_32: *mut u8,
+    out_has_vm_key: *mut i32,
+) -> i32 {
+    if pubkey_32.is_null()
+        || product_id.is_null()
+        || receipt_base64.is_null()
+        || expected_nonce_16.is_null()
+    {
+        return AEGIS_LIC_ERR_NULL_ARG;
+    }
+
+    let mut pk = [0u8; 32];
+    std::ptr::copy_nonoverlapping(pubkey_32, pk.as_mut_ptr(), 32);
+    let mut nonce = [0u8; 16];
+    std::ptr::copy_nonoverlapping(expected_nonce_16, nonce.as_mut_ptr(), 16);
+
+    let Ok(prod) = CStr::from_ptr(product_id).to_str() else {
+        return AEGIS_LIC_ERR_FORMAT;
+    };
+    let Ok(b64) = CStr::from_ptr(receipt_base64).to_str() else {
+        return AEGIS_LIC_ERR_FORMAT;
+    };
+    let Ok(receipt) = crate::receipt::SignedReceipt::from_base64(b64) else {
+        return AEGIS_LIC_ERR_FORMAT;
+    };
+
+    let local_hwid = collect_local_hwid().0;
+    match receipt.verify(&pk, prod, &local_hwid, &nonce, None) {
+        Ok(payload) => {
+            if !out_features.is_null() {
+                *out_features = payload.features;
+            }
+            if !out_lease_expires.is_null() {
+                *out_lease_expires = payload.lease_expires_at;
+            }
+            if let Some(vm_key) = payload.unmask_vm_key() {
+                if !out_vm_key_32.is_null() {
+                    std::ptr::copy_nonoverlapping(vm_key.as_ptr(), out_vm_key_32, 32);
+                }
+                if !out_has_vm_key.is_null() {
+                    *out_has_vm_key = 1;
+                }
+            } else if !out_has_vm_key.is_null() {
+                *out_has_vm_key = 0;
+            }
+            AEGIS_LIC_OK
+        }
+        Err(e) => match e {
+            crate::receipt::ReceiptError::InvalidSignature => AEGIS_LIC_ERR_SIGNATURE,
+            crate::receipt::ReceiptError::ProductMismatch => AEGIS_LIC_ERR_PRODUCT,
+            crate::receipt::ReceiptError::HwidMismatch => AEGIS_LIC_ERR_HWID,
+            crate::receipt::ReceiptError::NonceMismatch => AEGIS_LIC_ERR_NONCE,
+            crate::receipt::ReceiptError::LeaseExpired { .. } => AEGIS_LIC_ERR_LEASE_EXPIRED,
+            _ => AEGIS_LIC_ERR_FORMAT,
+        },
+    }
+}
