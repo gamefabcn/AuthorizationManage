@@ -197,6 +197,18 @@ impl LicenseVerifier {
         self
     }
 
+    /// Verifies a `SignedCrl` against this verifier's Ed25519 public key (and optional
+    /// monotonic `min_sequence`) and merges all revoked license IDs into the verifier.
+    pub fn with_signed_crl(
+        mut self,
+        crl: &crate::crl::SignedCrl,
+        min_sequence: Option<u64>,
+    ) -> Result<Self, crate::crl::CrlError> {
+        let verified = crl.verify(&self.public_key, min_sequence)?;
+        self.revoked_ids.extend(verified.revoked_ids.iter().copied());
+        Ok(self)
+    }
+
     pub fn verify_armored(&self, armored: &str) -> Result<LicensePayload, LicenseError> {
         let signed = SignedLicense::from_armored(armored)?;
         self.verify_signed(&signed)

@@ -1,7 +1,7 @@
 use aegis_common::crypto::chacha20_apply;
 use aegis_license::{
     collect_local_hwid, collect_local_signals, current_unix_timestamp, decode_key_32, Hwid,
-    LicensePayload, LicenseVerifier, SignedLicense, VendorKeyPair, LICENSE_VERSION,
+    LicensePayload, LicenseVerifier, SignedCrl, SignedLicense, VendorKeyPair, LICENSE_VERSION,
 };
 use aegis_pe::{analyze_pe64_deep, parse_pe64, DeepPeReport, FindingSeverity};
 use aegis_vm::{compiler, lifter, obfuscate, scanner};
@@ -151,9 +151,30 @@ enum LicenseAction {
         /// Comma-separated revoked license IDs (e.g. 1001,1002)
         #[arg(long, default_value = "")]
         revoked: String,
+        /// Optional path to an Ed25519-signed armored CRL file
+        #[arg(long)]
+        crl: Option<PathBuf>,
+        /// Minimum acceptable CRL sequence number (prevents CRL rollback)
+        #[arg(long)]
+        min_crl_seq: Option<u64>,
         /// Persisted high-water Unix timestamp to detect system clock rollback
         #[arg(long)]
         last_seen: Option<u64>,
+    },
+    /// Issue an Ed25519-signed armored revocation list (Signed CRL) for offline clients
+    IssueCrl {
+        /// Path to vendor private key file (or raw base64/hex key string)
+        #[arg(long)]
+        private_key: String,
+        /// Monotonic CRL sequence number
+        #[arg(long, default_value_t = 1)]
+        sequence: u64,
+        /// Comma-separated license IDs to revoke (e.g. 1001,1002)
+        #[arg(long, default_value = "")]
+        revoked: String,
+        /// Output CRL file path
+        #[arg(short, long)]
+        output: PathBuf,
     },
     /// Decode and display fields of an armored license file (signature unverified unless verified)
     Inspect {
@@ -299,6 +320,8 @@ fn cmd_license(action: LicenseAction) -> Result<(), Box<dyn std::error::Error>> 
             hwid,
             require_features,
             revoked,
+            crl,
+            min_crl_seq,
             last_seen,
         } => {
             let pk_bytes = load_key_32(&public_key)?;
@@ -322,10 +345,40 @@ fn cmd_license(action: LicenseAction) -> Result<(), Box<dyn std::error::Error>> 
                 }
                 verifier = verifier.with_revoked_ids(ids);
             }
+            if let Some(crl_path) = crl {
+                let crl_text = fs::read_to_string(&crl_path)?;
+                let signed_crl = SignedCrl::from_armored(&crl_text)?;
+                verifier = verifier.with_signed_crl(&signed_crl, min_crl_seq)?;
+            }
 
             let payload = verifier.verify_armored(&armored)?;
             println!("VALID LICENSE (Ed25519 signature verified)");
             print_license_payload(&payload);
+        }
+        LicenseAction::IssueCrl {
+            private_key,
+            sequence,
+            revoked,
+            output,
+        } => {
+            let key_bytes = load_key_32(&private_key)?;
+            let kp = VendorKeyPair::from_private_bytes(&key_bytes);
+            let mut ids = Vec::new();
+            for part in revoked.split(',') {
+                let t = part.trim();
+                if !t.is_empty() {
+                    ids.push(t.parse::<u64>()?);
+                }
+            }
+            let now = current_unix_timestamp();
+            let crl = kp.issue_crl(sequence, now, now + 86_400, ids);
+            fs::write(&output, crl.to_armored())?;
+            println!(
+                "Issued Signed CRL seq={} ({} revoked IDs) -> {}",
+                crl.payload.sequence,
+                crl.payload.revoked_ids.len(),
+                output.display()
+            );
         }
         LicenseAction::Inspect { license } => {
             let armored = fs::read_to_string(&license)?;

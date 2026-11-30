@@ -1,8 +1,10 @@
+pub mod crl;
 pub mod ffi;
 pub mod format;
 pub mod hwid;
 pub mod verifier;
 
+pub use crl::{CrlError, CrlPayload, SignedCrl, CRL_VERSION};
 pub use format::{CodecError, LicensePayload, SignedLicense, LICENSE_VERSION};
 pub use hwid::{collect_local_hwid, collect_local_signals, HardwareSignals, Hwid};
 pub use verifier::{
@@ -155,5 +157,39 @@ mod tests {
         let text = local.to_display_string();
         let parsed = Hwid::parse_hex(&text).expect("parse_hex failed");
         assert_eq!(parsed, local);
+    }
+
+    #[test]
+    fn test_signed_crl_and_verifier_integration() {
+        let kp = VendorKeyPair::generate();
+        let pk = kp.public_key_bytes();
+        let signed_lic = kp.issue(sample_payload(None)).unwrap();
+
+        let crl = kp.issue_crl(5, 1_710_000_000, 1_710_086_400, vec![10002, 10001, 10001]);
+        let armored = crl.to_armored();
+        let decoded = SignedCrl::from_armored(&armored).expect("CRL decode failed");
+        assert_eq!(decoded.payload.revoked_ids, vec![10001, 10002]);
+
+        // Sequence rollback rejected
+        assert!(matches!(
+            decoded.verify(&pk, Some(6)),
+            Err(CrlError::SequenceRollback { .. })
+        ));
+
+        // Tampered CRL rejected
+        let mut raw = crl.to_bytes();
+        raw[10] ^= 0xFF;
+        let bad_crl = SignedCrl::from_bytes(&raw).unwrap();
+        assert_eq!(bad_crl.verify(&pk, None), Err(CrlError::InvalidSignature));
+
+        // Valid CRL blocks revoked license #10001 in LicenseVerifier
+        let verifier = LicenseVerifier::new(pk, "com.acme.studio.x64")
+            .with_current_time(1_710_000_000)
+            .with_signed_crl(&decoded, Some(5))
+            .expect("valid CRL should load");
+        assert_eq!(
+            verifier.verify_signed(&signed_lic),
+            Err(LicenseError::Revoked { license_id: 10001 })
+        );
     }
 }
