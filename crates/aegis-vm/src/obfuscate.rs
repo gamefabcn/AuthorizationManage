@@ -7,10 +7,14 @@ use rand::seq::SliceRandom;
 use rand::Rng;
 use std::collections::{BTreeSet, HashMap};
 
-/// Applies all VM IR obfuscation passes while guaranteeing identical architectural behavior.
+/// Applies all VM IR obfuscation passes while guaranteeing identical architectural behavior:
+/// 1. Flag-safe Constant Splitting
+/// 2. Flag-safe Polymorphic MBA Arithmetic Substitution
+/// 3. Basic-Block Shuffling & NOP Jitter
 pub fn obfuscate_vm_ir(ir: &[VmIr]) -> Vec<VmIr> {
     let split = pass_constant_splitting(ir);
-    pass_shuffle_basic_blocks(&split)
+    let mba = pass_mba_arithmetic(&split);
+    pass_shuffle_basic_blocks(&mba)
 }
 
 /// Returns true if an instruction reads `RFLAGS`.
@@ -89,7 +93,61 @@ pub fn pass_constant_splitting(ir: &[VmIr]) -> Vec<VmIr> {
         }
     }
 
-    // Remap branch targets
+    for op in &mut out {
+        match op {
+            VmIr::Jmp(t) => *t = old_to_new[*t],
+            VmIr::Jcc(_, t) => *t = old_to_new[*t],
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// Pass 2: Polymorphic Mixed Boolean-Arithmetic (MBA) substitution when RFLAGS is dead.
+/// Rewrites immediate `ADD`/`SUB`/`XOR` into randomized algebraically equivalent sequences:
+/// - `x + c == ~(~x - c)` or `(x + k) + (c - k)`
+/// - `x - c == ~(~x + c)` or `(x - k) - (c - k)`
+/// - `x ^ c == (x ^ k) ^ (c ^ k)`
+pub fn pass_mba_arithmetic(ir: &[VmIr]) -> Vec<VmIr> {
+    let mut rng = rand::thread_rng();
+    let mut out = Vec::with_capacity(ir.len() * 2);
+    let mut old_to_new: Vec<usize> = Vec::with_capacity(ir.len());
+
+    for (i, op) in ir.iter().enumerate() {
+        old_to_new.push(out.len());
+        match *op {
+            VmIr::AddRegImm32(d, c) if is_flags_dead_after(ir, i) => {
+                if rng.gen_bool(0.5) {
+                    out.push(VmIr::NotReg(d, false));
+                    out.push(VmIr::SubRegImm32(d, c));
+                    out.push(VmIr::NotReg(d, false));
+                } else {
+                    let k: u32 = rng.gen();
+                    out.push(VmIr::AddRegImm32(d, k));
+                    out.push(VmIr::AddRegImm32(d, c.wrapping_sub(k)));
+                }
+            }
+            VmIr::SubRegImm32(d, c) if is_flags_dead_after(ir, i) => {
+                if rng.gen_bool(0.5) {
+                    out.push(VmIr::NotReg(d, false));
+                    out.push(VmIr::AddRegImm32(d, c));
+                    out.push(VmIr::NotReg(d, false));
+                } else {
+                    let k: u32 = rng.gen();
+                    out.push(VmIr::SubRegImm32(d, k));
+                    out.push(VmIr::SubRegImm32(d, c.wrapping_sub(k)));
+                }
+            }
+            VmIr::XorRegImm32(d, c) if is_flags_dead_after(ir, i) => {
+                let k: u32 = rng.gen();
+                out.push(VmIr::XorRegImm32(d, k));
+                out.push(VmIr::XorRegImm32(d, c ^ k));
+            }
+            ref other => out.push(other.clone()),
+        }
+    }
+
     for op in &mut out {
         match op {
             VmIr::Jmp(t) => *t = old_to_new[*t],

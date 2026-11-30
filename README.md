@@ -135,22 +135,24 @@ cargo run --release -p aegis-cli -- license issue-crl \
   -o ./revoked.crl
 ```
 
-### 第 5 步：校验授权（含功能位图、CRL 序列号与时钟回拨检测）
+### 第 5 步：校验授权（含功能位图、HWID 容错、CRL 序列号与时钟回拨检测）
 ```bash
 cargo run --release -p aegis-cli -- license verify \
   --public-key ./keys/vendor_public.key \
   --product com.acme.studio.x64 \
   --license ./client.lic \
+  --hwid-min-matches 3 \
   --require-features 0x03 \
   --crl ./revoked.crl \
   --min-crl-seq 1
 ```
+> 硬件容错说明：`Hwid` 为 4 维度独立 64 位 SHA-256 槽位（CPU + OS `MachineGuid` + 主板 SMBIOS UUID + 系统盘序列号），`--hwid-min-matches 4` 为严格全匹配，`3` 表示允许用户更换单件硬件（如换固态硬盘）仍正常通过，同时拦截跨机复制。
 
 ---
 
 ## 5. 实战二：x64 核心算法 L3 虚拟化与混淆
 
-将核心业务算法（如加密校验、特征计算、授权派生等）标记后编译为**每次随机化 48-Opcode 映射 + 常量拆分 + 基本块乱序 + ChaCha20 加密**的 `.avm` 字节码包。
+将核心业务算法（如加密校验、特征计算、授权派生等）标记后编译为 **`.avm` v2 加固字节码包**：每次编译均随机生成 **48-Opcode 置换表 + 16 虚拟寄存器随机映射 + 常量拆分 + MBA 多态算术替换 + 基本块乱序 + 按 PC 位置动态滚动字节密钥 + ChaCha20 外层加密**。
 
 ### 第 1 步：在 C/C++（或 Rust）源码中标记保护区
 引入 [`crates/aegis-sdk/include/aegis_sdk.h`](crates/aegis-sdk/include/aegis_sdk.h)（参考完整样例 [`tests/fixtures/sample_vm_algo.c`](tests/fixtures/sample_vm_algo.c)）：

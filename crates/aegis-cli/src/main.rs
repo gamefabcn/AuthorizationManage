@@ -145,6 +145,9 @@ enum LicenseAction {
         /// Optional override HWID hex (defaults to local machine HWID if license is HWID-bound)
         #[arg(long)]
         hwid: Option<String>,
+        /// Minimum matching HWID hardware components out of 4 (4=exact, 3=tolerate 1 part change)
+        #[arg(long, default_value_t = 4)]
+        hwid_min_matches: u8,
         /// Required feature bitmask in decimal or 0x hex (e.g. 0x03)
         #[arg(long, default_value = "0")]
         require_features: String,
@@ -247,10 +250,12 @@ fn cmd_license(action: LicenseAction) -> Result<(), Box<dyn std::error::Error>> 
         LicenseAction::Hwid { verbose } => {
             if verbose {
                 let sig = collect_local_signals();
-                println!("CPU Vendor: {}", sig.cpu_vendor);
-                println!("CPU Brand:  {}", sig.cpu_brand);
-                println!("Machine ID: {}", sig.machine_id);
-                println!("Hostname:   {}", sig.hostname);
+                println!("CPU Vendor:  {}", sig.cpu_vendor);
+                println!("CPU Brand:   {}", sig.cpu_brand);
+                println!("Machine ID:  {}", sig.machine_id);
+                println!("Board UUID:  {}", sig.board_uuid);
+                println!("Disk Serial: {}", sig.disk_serial);
+                println!("Hostname:    {}", sig.hostname);
             }
             let hwid = collect_local_hwid();
             println!("HWID: {}", hwid);
@@ -318,6 +323,7 @@ fn cmd_license(action: LicenseAction) -> Result<(), Box<dyn std::error::Error>> 
             product,
             license,
             hwid,
+            hwid_min_matches,
             require_features,
             revoked,
             crl,
@@ -328,7 +334,9 @@ fn cmd_license(action: LicenseAction) -> Result<(), Box<dyn std::error::Error>> 
             let armored = fs::read_to_string(&license)?;
             let req_mask = parse_u64_mask(&require_features)?;
 
-            let mut verifier = LicenseVerifier::new(pk_bytes, product).require_features(req_mask);
+            let mut verifier = LicenseVerifier::new(pk_bytes, product)
+                .require_features(req_mask)
+                .with_hwid_min_matches(hwid_min_matches);
             if let Some(h) = hwid {
                 verifier = verifier.with_expected_hwid(Hwid::parse_hex(&h)?);
             }
@@ -668,7 +676,7 @@ fn cmd_vm_compile(
                     let block = compiler::compile_vm_ir(&final_ir, &master_key);
                     let mut decrypted = block.encrypted_bytecode.clone();
                     chacha20_apply(&master_key, &block.nonce, 1, &mut decrypted);
-                    assert_eq!(decrypted, block.plaintext_bytecode);
+                    assert_eq!(decrypted, block.masked_bytecode);
 
                     let avm_bytes = block.to_avm_bytes();
                     compiled_count += 1;

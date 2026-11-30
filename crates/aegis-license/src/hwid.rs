@@ -1,39 +1,93 @@
-//! Deterministic SHA-256 Hardware Fingerprint (HWID) collection and parsing.
+//! Multi-dimensional 32-byte Hardware Fingerprint (HWID) with component-level tolerance matching.
+//!
+//! Layout of the 32-byte `Hwid` (4 independent 64-bit domain-separated SHA-256 slots):
+//! - `bytes[0..8]`   : CPU component (`cpu_vendor` + `cpu_brand` via x86-64 CPUID)
+//! - `bytes[8..16]`  : OS Machine GUID (Windows Registry `MachineGuid` / Linux `/etc/machine-id`)
+//! - `bytes[16..24]` : Motherboard / SMBIOS UUID (Windows `Win32_ComputerSystemProduct` / Linux DMI)
+//! - `bytes[24..32]` : System Disk / Volume Serial (Windows `vol C:` / Linux hostname + root FS)
+//!
+//! This preserves the exact 32-byte binary ABI while enabling both strict (`4/4`) and
+//! hardware-upgrade-tolerant (`3/4` or `2/4`) matching.
 
 use sha2::{Digest, Sha256};
 
-const HWID_DOMAIN: &[u8] = b"AEGIS-HWID-V1";
+const DOMAIN_CPU: &[u8] = b"AEGIS-HWID-CPU-V2";
+const DOMAIN_OS: &[u8] = b"AEGIS-HWID-OS-V2";
+const DOMAIN_BOARD: &[u8] = b"AEGIS-HWID-BOARD-V2";
+const DOMAIN_DISK: &[u8] = b"AEGIS-HWID-DISK-V2";
 
-/// Structured machine hardware signals hashed into a 32-byte HWID.
+pub const HWID_COMPONENT_COUNT: u8 = 4;
+
+/// Four independent machine hardware dimensions hashed into 4 × 8-byte slots of `Hwid`.
 #[derive(Clone, Debug, Default)]
 pub struct HardwareSignals {
     pub cpu_vendor: String,
     pub cpu_brand: String,
     pub machine_id: String,
+    pub board_uuid: String,
+    pub disk_serial: String,
+    /// Legacy/fallback field retained for ergonomics if `disk_serial` is empty.
     pub hostname: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Hwid(pub [u8; 32]);
 
+fn hash_slot_8(domain: &[u8], parts: &[&str]) -> [u8; 8] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    for p in parts {
+        let t = p.trim();
+        hasher.update(&(t.len() as u32).to_le_bytes());
+        hasher.update(t.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut slot = [0u8; 8];
+    slot.copy_from_slice(&digest[0..8]);
+    slot
+}
+
 impl Hwid {
-    /// Computes a domain-separated SHA-256 HWID from normalized hardware signals.
+    /// Computes a 4-component 32-byte HWID from normalized hardware signals.
     pub fn from_signals(signals: &HardwareSignals) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(HWID_DOMAIN);
-        for field in [
-            signals.cpu_vendor.trim(),
-            signals.cpu_brand.trim(),
-            signals.machine_id.trim(),
-            signals.hostname.trim(),
-        ] {
-            hasher.update(&(field.len() as u32).to_le_bytes());
-            hasher.update(field.as_bytes());
-        }
-        let digest = hasher.finalize();
+        let cpu_slot = hash_slot_8(DOMAIN_CPU, &[&signals.cpu_vendor, &signals.cpu_brand]);
+        let os_slot = hash_slot_8(DOMAIN_OS, &[&signals.machine_id]);
+        let board_slot = hash_slot_8(DOMAIN_BOARD, &[&signals.board_uuid]);
+        let disk_sig = if !signals.disk_serial.trim().is_empty() {
+            signals.disk_serial.as_str()
+        } else {
+            signals.hostname.as_str()
+        };
+        let disk_slot = hash_slot_8(DOMAIN_DISK, &[disk_sig]);
+
         let mut out = [0u8; 32];
-        out.copy_from_slice(&digest);
+        out[0..8].copy_from_slice(&cpu_slot);
+        out[8..16].copy_from_slice(&os_slot);
+        out[16..24].copy_from_slice(&board_slot);
+        out[24..32].copy_from_slice(&disk_slot);
         Hwid(out)
+    }
+
+    /// Returns how many of the 4 independent 64-bit hardware slots match (`0..=4`) in constant time.
+    pub fn matching_components(&self, other: &Hwid) -> u8 {
+        let mut matched = 0u8;
+        for slot in 0..4 {
+            let start = slot * 8;
+            let mut diff = 0u8;
+            for i in 0..8 {
+                diff |= self.0[start + i] ^ other.0[start + i];
+            }
+            if diff == 0 {
+                matched += 1;
+            }
+        }
+        matched
+    }
+
+    /// Returns true if at least `min_matches` (`1..=4`) hardware components match.
+    pub fn matches_with_tolerance(&self, other: &Hwid, min_matches: u8) -> bool {
+        let required = min_matches.clamp(1, HWID_COMPONENT_COUNT);
+        self.matching_components(other) >= required
     }
 
     /// Formats as lowercase hex grouped by 8 characters (`xxxxxxxx-xxxxxxxx-...`).
@@ -81,7 +135,7 @@ impl std::fmt::Debug for Hwid {
     }
 }
 
-/// Collects local machine hardware signals (x86-64 CPUID + OS machine identifier) and returns `Hwid`.
+/// Collects local machine hardware signals across all 4 dimensions and returns `Hwid`.
 pub fn collect_local_hwid() -> Hwid {
     let signals = collect_local_signals();
     Hwid::from_signals(&signals)
@@ -90,11 +144,15 @@ pub fn collect_local_hwid() -> Hwid {
 pub fn collect_local_signals() -> HardwareSignals {
     let (cpu_vendor, cpu_brand) = read_x86_cpuid();
     let machine_id = read_os_machine_id();
+    let board_uuid = read_board_uuid();
+    let disk_serial = read_disk_serial();
     let hostname = read_hostname();
     HardwareSignals {
         cpu_vendor,
         cpu_brand,
         machine_id,
+        board_uuid,
+        disk_serial,
         hostname,
     }
 }
@@ -136,7 +194,7 @@ fn read_x86_cpuid() -> (String, String) {
 
 #[cfg(target_os = "linux")]
 fn read_os_machine_id() -> String {
-    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id", "/sys/class/dmi/id/product_uuid"] {
+    for path in ["/etc/machine-id", "/var/lib/dbus/machine-id"] {
         if let Ok(content) = std::fs::read_to_string(path) {
             let t = content.trim();
             if !t.is_empty() {
@@ -147,9 +205,41 @@ fn read_os_machine_id() -> String {
     String::new()
 }
 
+#[cfg(target_os = "linux")]
+fn read_board_uuid() -> String {
+    for path in [
+        "/sys/class/dmi/id/product_uuid",
+        "/sys/class/dmi/id/board_serial",
+        "/sys/class/dmi/id/product_name",
+    ] {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            let t = content.trim();
+            if !t.is_empty() {
+                return t.to_owned();
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(target_os = "linux")]
+fn read_disk_serial() -> String {
+    // Try stable block device UUIDs or fallback to hostname
+    if let Ok(entries) = std::fs::read_dir("/dev/disk/by-uuid") {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        if let Some(first) = names.first() {
+            return first.clone();
+        }
+    }
+    read_hostname()
+}
+
 #[cfg(target_os = "windows")]
 fn read_os_machine_id() -> String {
-    // Query HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid via reg.exe without extra crate bloat
     if let Ok(out) = std::process::Command::new("reg")
         .args([
             "query",
@@ -173,9 +263,75 @@ fn read_os_machine_id() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_default()
 }
 
+#[cfg(target_os = "windows")]
+fn read_board_uuid() -> String {
+    // Query SMBIOS UUID via PowerShell CIM (works on modern Windows 10/11 where wmic may be absent)
+    if let Ok(out) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-CimInstance Win32_ComputerSystemProduct).UUID",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    // Fallback to wmic on older Windows installations
+    if let Ok(out) = std::process::Command::new("wmic")
+        .args(["csproduct", "get", "uuid"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+                let t = line.trim();
+                if !t.is_empty() {
+                    return t.to_owned();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(target_os = "windows")]
+fn read_disk_serial() -> String {
+    // Query system volume C: serial number via cmd /C vol C:
+    if let Ok(out) = std::process::Command::new("cmd")
+        .args(["/C", "vol", "C:"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(serial) = line.split_whitespace().last() {
+                    if serial.len() == 9 && serial.as_bytes()[4] == b'-' {
+                        return serial.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    read_hostname()
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn read_os_machine_id() -> String {
     String::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_board_uuid() -> String {
+    String::new()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn read_disk_serial() -> String {
+    read_hostname()
 }
 
 fn read_hostname() -> String {

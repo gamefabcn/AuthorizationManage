@@ -41,6 +41,7 @@ mod tests {
             cpu_brand: "Xeon".into(),
             machine_id: "unit-test-guid-1".into(),
             hostname: "workstation-1".into(),
+            ..Default::default()
         });
 
         let signed = kp.issue(sample_payload(Some(hw.0))).expect("issue failed");
@@ -84,12 +85,14 @@ mod tests {
             cpu_brand: "EPYC".into(),
             machine_id: "machine-A".into(),
             hostname: "host-A".into(),
+            ..Default::default()
         });
         let hw_other = Hwid::from_signals(&HardwareSignals {
             cpu_vendor: "AuthenticAMD".into(),
             cpu_brand: "EPYC".into(),
             machine_id: "machine-B".into(),
             hostname: "host-B".into(),
+            ..Default::default()
         });
 
         let signed = kp.issue(sample_payload(Some(hw_good.0))).unwrap();
@@ -237,5 +240,69 @@ mod tests {
             decoded.verify(&pk, "com.acme.studio.x64", &hw, &nonce, Some(1_710_005_000)),
             Err(ReceiptError::LeaseExpired { .. })
         ));
+    }
+
+    #[test]
+    fn test_hwid_multi_component_tolerance() {
+        let kp = VendorKeyPair::generate();
+        let pk = kp.public_key_bytes();
+
+        let original_machine = HardwareSignals {
+            cpu_vendor: "GenuineIntel".into(),
+            cpu_brand: "Intel Core i9".into(),
+            machine_id: "os-guid-1111".into(),
+            board_uuid: "board-uuid-AAAA".into(),
+            disk_serial: "DISK-0001".into(),
+            hostname: "workstation".into(),
+        };
+        // Same PC after swapping SSD (3 of 4 components match)
+        let upgraded_disk_machine = HardwareSignals {
+            disk_serial: "DISK-NEW-9999".into(),
+            ..original_machine.clone()
+        };
+        // Different PC (only same CPU model -> 1 of 4 components match)
+        let different_machine = HardwareSignals {
+            cpu_vendor: "GenuineIntel".into(),
+            cpu_brand: "Intel Core i9".into(),
+            machine_id: "os-guid-2222".into(),
+            board_uuid: "board-uuid-BBBB".into(),
+            disk_serial: "DISK-OTHER".into(),
+            hostname: "other-pc".into(),
+        };
+
+        let hw_orig = Hwid::from_signals(&original_machine);
+        let hw_upgraded = Hwid::from_signals(&upgraded_disk_machine);
+        let hw_diff = Hwid::from_signals(&different_machine);
+
+        assert_eq!(hw_orig.matching_components(&hw_upgraded), 3);
+        assert_eq!(hw_orig.matching_components(&hw_diff), 1);
+
+        let signed = kp.issue(sample_payload(Some(hw_orig.0))).unwrap();
+
+        // Strict (4/4) rejects disk swap
+        assert_eq!(
+            LicenseVerifier::new(pk, "com.acme.studio.x64")
+                .with_expected_hwid(hw_upgraded)
+                .with_current_time(1_710_000_000)
+                .verify_signed(&signed),
+            Err(LicenseError::HwidMismatch)
+        );
+
+        // Tolerant (3/4) accepts single hardware swap, still rejects cloned/different machine
+        assert!(LicenseVerifier::new(pk, "com.acme.studio.x64")
+            .with_expected_hwid(hw_upgraded)
+            .with_hwid_min_matches(3)
+            .with_current_time(1_710_000_000)
+            .verify_signed(&signed)
+            .is_ok());
+
+        assert_eq!(
+            LicenseVerifier::new(pk, "com.acme.studio.x64")
+                .with_expected_hwid(hw_diff)
+                .with_hwid_min_matches(3)
+                .with_current_time(1_710_000_000)
+                .verify_signed(&signed),
+            Err(LicenseError::HwidMismatch)
+        );
     }
 }

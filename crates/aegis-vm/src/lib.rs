@@ -8,10 +8,10 @@ mod tests {
     use super::*;
     use aegis_common::abi::{VM_END_MARKER, VM_START_MARKER};
     use aegis_common::crypto::chacha20_apply;
-    use aegis_common::vm_isa::{execute_vm, VmContext};
+    use aegis_common::vm_isa::{execute_vm_hardened, VmContext};
 
     #[test]
-    fn test_scan_lift_compile_and_execute_loop_with_obfuscation() {
+    fn test_scan_lift_compile_and_execute_loop_with_hardened_obfuscation() {
         // Hand-assembled x64 snippet: sum(1..=10) = 55
         let code: &[u8] = &[
             0x31, 0xC0, // xor eax, eax
@@ -41,31 +41,43 @@ mod tests {
         let key = [0x42u8; 32];
         for candidate in [&ir, &obf_ir] {
             let compiled = compiler::compile_vm_ir(candidate, &key);
+            assert_ne!(compiled.rolling_seed, 0);
+
             let mut decrypted = compiled.encrypted_bytecode.clone();
             chacha20_apply(&key, &compiled.nonce, 1, &mut decrypted);
-            assert_eq!(decrypted, compiled.plaintext_bytecode);
+            assert_eq!(decrypted, compiled.masked_bytecode);
 
             let mut ctx = VmContext::default();
-            let ok = unsafe { execute_vm(&mut ctx, &decrypted, &compiled.opcode_decode_map) };
+            let ok = unsafe {
+                execute_vm_hardened(
+                    &mut ctx,
+                    &decrypted,
+                    &compiled.opcode_decode_map,
+                    &compiled.reg_decode_map,
+                    compiled.rolling_seed,
+                )
+            };
             assert!(ok);
             assert_eq!(ctx.regs[0], 55, "RAX should equal sum(1..=10) = 55");
             assert_eq!(ctx.regs[1], 11, "RCX should equal 11 after loop");
+
+            // Wrong rolling seed must NOT produce the right answer
+            let mut bad_ctx = VmContext::default();
+            let bad_ok = unsafe {
+                execute_vm_hardened(
+                    &mut bad_ctx,
+                    &decrypted,
+                    &compiled.opcode_decode_map,
+                    &compiled.reg_decode_map,
+                    compiled.rolling_seed ^ 0x1234,
+                )
+            };
+            assert!(!bad_ok || bad_ctx.regs[0] != 55);
         }
     }
 
     #[test]
-    fn test_extended_x64_ops_cmov_rotate_neg_not_push_pop() {
-        // x64 snippet exercising: mov, rol, ror, neg, not, cmp, cmovg, push, pop
-        //   mov eax, 0x12345678        ; B8 78 56 34 12
-        //   rol eax, 4                 ; C1 C0 04           -> 0x23456781
-        //   ror eax, 4                 ; C1 C8 04           -> 0x12345678
-        //   mov edx, 0x00000042        ; BA 42 00 00 00
-        //   cmp eax, edx               ; 39 D0              -> eax > edx
-        //   cmovg eax, edx             ; 0F 4F C2           -> eax = 0x42
-        //   push rax                   ; 50
-        //   not eax                    ; F7 D0              -> ~0x42
-        //   pop rbx                    ; 5B                 -> rbx = 0x42
-        //   neg ebx                    ; F7 DB              -> ebx = -0x42 (u32)
+    fn test_extended_x64_ops_cmov_rotate_neg_not_push_pop_mba() {
         let code: &[u8] = &[
             0xB8, 0x78, 0x56, 0x34, 0x12,
             0xC1, 0xC0, 0x04,
@@ -87,10 +99,16 @@ mod tests {
         let mut stack = [0u64; 32];
         let stack_top = unsafe { stack.as_mut_ptr().add(stack.len()) as u64 };
         let mut ctx = VmContext::default();
-        ctx.regs[4] = stack_top; // RSP
+        ctx.regs[4] = stack_top; // hardware RSP
 
         let ok = unsafe {
-            execute_vm(&mut ctx, &compiled.plaintext_bytecode, &compiled.opcode_decode_map)
+            execute_vm_hardened(
+                &mut ctx,
+                &compiled.masked_bytecode,
+                &compiled.opcode_decode_map,
+                &compiled.reg_decode_map,
+                compiled.rolling_seed,
+            )
         };
         assert!(ok);
         assert_eq!(ctx.regs[0], (!0x42u32) as u64);

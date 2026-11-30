@@ -41,7 +41,7 @@ pub unsafe extern "C" fn aegis_get_local_hwid(out_hwid_32: *mut u8) -> i32 {
     AEGIS_LIC_OK
 }
 
-/// Verifies an armored UTF-8 license string against `pubkey_32` and `product_id`.
+/// Verifies an armored UTF-8 license string against `pubkey_32` and `product_id` (strict 4/4 HWID).
 ///
 /// # Safety
 /// `pubkey_32` must point to 32 bytes; `product_id` and `armored_license` must be NUL-terminated UTF-8 strings.
@@ -53,6 +53,31 @@ pub unsafe extern "C" fn aegis_verify_license(
     armored_license: *const c_char,
     required_features: u64,
     last_seen_unix: u64,
+    out_info: *mut AegisLicenseInfoC,
+) -> i32 {
+    aegis_verify_license_ex(
+        pubkey_32,
+        product_id,
+        armored_license,
+        required_features,
+        last_seen_unix,
+        crate::hwid::HWID_COMPONENT_COUNT,
+        out_info,
+    )
+}
+
+/// Extended license verification supporting component-level HWID tolerance (`hwid_min_matches`: 1..=4).
+///
+/// # Safety
+/// Same pointer validity requirements as `aegis_verify_license`.
+#[no_mangle]
+pub unsafe extern "C" fn aegis_verify_license_ex(
+    pubkey_32: *const u8,
+    product_id: *const c_char,
+    armored_license: *const c_char,
+    required_features: u64,
+    last_seen_unix: u64,
+    hwid_min_matches: u8,
     out_info: *mut AegisLicenseInfoC,
 ) -> i32 {
     if pubkey_32.is_null() || product_id.is_null() || armored_license.is_null() {
@@ -68,7 +93,9 @@ pub unsafe extern "C" fn aegis_verify_license(
         return AEGIS_LIC_ERR_FORMAT;
     };
 
-    let mut verifier = LicenseVerifier::new(pk, prod).require_features(required_features);
+    let mut verifier = LicenseVerifier::new(pk, prod)
+        .require_features(required_features)
+        .with_hwid_min_matches(hwid_min_matches);
     if last_seen_unix > 0 {
         verifier = verifier.with_last_seen_time(last_seen_unix);
     }

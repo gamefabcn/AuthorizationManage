@@ -1,10 +1,10 @@
 //! Explicitly linkable Aegis L3 VM Runtime (Rust API + Windows x64 C/C++ FFI).
 //!
-//! Target applications link this crate (or `aegis_vm_runtime.dll`) directly to execute
-//! `.avm` encrypted bytecode packages compiled by `aegis-pack vm-compile`.
+//! Supports `.avm` v1 and hardened `.avm` v2 packages (48-opcode random permutation +
+//! 16-register random bijection + dynamic position-dependent rolling byte key + ChaCha20).
 
 use aegis_common::crypto::chacha20_apply;
-use aegis_common::vm_isa::{execute_vm, VmContext, VM_OPCODE_COUNT};
+use aegis_common::vm_isa::{execute_vm_hardened, VmContext, IDENTITY_REG_MAP, VM_OPCODE_COUNT};
 
 pub const AVM_MAGIC: [u8; 4] = *b"AVM1";
 
@@ -15,8 +15,11 @@ pub const AEGIS_VM_ERR_EXEC_FAILED: i32 = -3;
 
 #[derive(Clone, Debug)]
 pub struct AvmPackage {
+    pub version: u16,
     pub nonce: [u8; 12],
     pub opcode_decode_map: [u8; VM_OPCODE_COUNT],
+    pub reg_decode_map: [u8; 16],
+    pub rolling_seed: u64,
     pub encrypted_bytecode: Vec<u8>,
 }
 
@@ -47,15 +50,15 @@ impl std::error::Error for VmRuntimeError {}
 
 impl AvmPackage {
     pub fn decode(raw: &[u8]) -> Result<Self, VmRuntimeError> {
-        let header_len = 4 + 2 + 2 + 12 + VM_OPCODE_COUNT + 4;
-        if raw.len() < header_len {
+        let base_header = 4 + 2 + 2 + 12 + VM_OPCODE_COUNT;
+        if raw.len() < base_header + 4 {
             return Err(VmRuntimeError::Truncated);
         }
         if raw[0..4] != AVM_MAGIC {
             return Err(VmRuntimeError::InvalidMagic);
         }
         let version = u16::from_le_bytes([raw[4], raw[5]]);
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(VmRuntimeError::UnsupportedVersion(version));
         }
         let op_count = u16::from_le_bytes([raw[6], raw[7]]);
@@ -69,43 +72,60 @@ impl AvmPackage {
         let mut opcode_decode_map = [0u8; VM_OPCODE_COUNT];
         opcode_decode_map.copy_from_slice(&raw[20..20 + VM_OPCODE_COUNT]);
 
-        let len_off = 20 + VM_OPCODE_COUNT;
-        let bc_len = u32::from_le_bytes([
-            raw[len_off],
-            raw[len_off + 1],
-            raw[len_off + 2],
-            raw[len_off + 3],
-        ]) as usize;
+        let mut cur = 20 + VM_OPCODE_COUNT;
+        let (reg_decode_map, rolling_seed) = if version == 2 {
+            if raw.len() < cur + 16 + 8 + 4 {
+                return Err(VmRuntimeError::Truncated);
+            }
+            let mut reg_map = [0u8; 16];
+            reg_map.copy_from_slice(&raw[cur..cur + 16]);
+            cur += 16;
+            let seed = u64::from_le_bytes(raw[cur..cur + 8].try_into().unwrap());
+            cur += 8;
+            (reg_map, seed)
+        } else {
+            (IDENTITY_REG_MAP, 0u64)
+        };
 
-        let bc_start = len_off + 4;
+        let bc_len = u32::from_le_bytes(raw[cur..cur + 4].try_into().unwrap()) as usize;
+        let bc_start = cur + 4;
         if raw.len() < bc_start + bc_len {
             return Err(VmRuntimeError::Truncated);
         }
 
         Ok(Self {
+            version,
             nonce,
             opcode_decode_map,
+            reg_decode_map,
+            rolling_seed,
             encrypted_bytecode: raw[bc_start..bc_start + bc_len].to_vec(),
         })
     }
 
-    /// Decrypts the bytecode into a temporary buffer, executes it against `ctx`,
-    /// and wipes the plaintext buffer before returning.
+    /// Decrypts the outer ChaCha20 layer into a rolling-masked buffer, executes on-the-fly with
+    /// `execute_vm_hardened`, and wipes the buffer before returning.
     pub fn execute(&self, ctx: &mut VmContext, key: &[u8; 32]) -> Result<(), VmRuntimeError> {
-        let mut plaintext = self.encrypted_bytecode.clone();
-        chacha20_apply(key, &self.nonce, 1, &mut plaintext);
+        let mut masked_buf = self.encrypted_bytecode.clone();
+        chacha20_apply(key, &self.nonce, 1, &mut masked_buf);
 
-        // Provide an isolated scratch stack if caller didn't supply RSP
         let mut scratch_stack = [0u64; 256];
         let provided_rsp = ctx.regs[4];
         if provided_rsp == 0 {
             ctx.regs[4] = unsafe { scratch_stack.as_mut_ptr().add(scratch_stack.len()) as u64 };
         }
 
-        let ok = unsafe { execute_vm(ctx, &plaintext, &self.opcode_decode_map) };
+        let ok = unsafe {
+            execute_vm_hardened(
+                ctx,
+                &masked_buf,
+                &self.opcode_decode_map,
+                &self.reg_decode_map,
+                self.rolling_seed,
+            )
+        };
 
-        // Zeroize temporary decrypted bytecode buffer
-        for b in &mut plaintext {
+        for b in &mut masked_buf {
             unsafe { core::ptr::write_volatile(b, 0) };
         }
 

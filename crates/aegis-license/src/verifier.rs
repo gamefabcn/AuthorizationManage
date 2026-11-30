@@ -152,6 +152,8 @@ pub struct LicenseVerifier {
     public_key: [u8; 32],
     expected_product: String,
     expected_hwid: Option<Hwid>,
+    /// Minimum matching hardware components out of 4 (`4` = strict exact match, `3` = 3-of-4 tolerant).
+    hwid_min_matches: u8,
     current_time: Option<u64>,
     last_seen_time: Option<u64>,
     required_features: u64,
@@ -164,6 +166,7 @@ impl LicenseVerifier {
             public_key,
             expected_product: expected_product.into(),
             expected_hwid: None,
+            hwid_min_matches: crate::hwid::HWID_COMPONENT_COUNT,
             current_time: None,
             last_seen_time: None,
             required_features: 0,
@@ -173,6 +176,12 @@ impl LicenseVerifier {
 
     pub fn with_expected_hwid(mut self, hwid: Hwid) -> Self {
         self.expected_hwid = Some(hwid);
+        self
+    }
+
+    /// Configures multi-component HWID match tolerance (`4` = exact, `3` = tolerate 1 replaced hardware part).
+    pub fn with_hwid_min_matches(mut self, min_matches: u8) -> Self {
+        self.hwid_min_matches = min_matches.clamp(1, crate::hwid::HWID_COMPONENT_COUNT);
         self
     }
 
@@ -265,12 +274,12 @@ impl LicenseVerifier {
             });
         }
 
-        // 5. HWID binding (enforced whenever the license carries an HWID)
+        // 5. HWID binding (enforced whenever the license carries an HWID; supports 1..=4 component tolerance)
         if let Some(bound_hwid) = p.hwid {
             let local = self
                 .expected_hwid
                 .unwrap_or_else(crate::hwid::collect_local_hwid);
-            if bound_hwid != local.0 {
+            if !Hwid(bound_hwid).matches_with_tolerance(&local, self.hwid_min_matches) {
                 return Err(LicenseError::HwidMismatch);
             }
         }

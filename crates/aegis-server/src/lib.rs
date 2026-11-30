@@ -56,6 +56,8 @@ mod tests {
             cpu_vendor: "GenuineIntel".into(),
             cpu_brand: "Xeon".into(),
             machine_id: tag.into(),
+            board_uuid: format!("board-{}", tag),
+            disk_serial: format!("disk-{}", tag),
             hostname: tag.into(),
         })
         .to_display_string()

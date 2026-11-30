@@ -49,6 +49,20 @@ int32_t aegis_verify_license(
 );
 
 /**
+ * Extended license verification with multi-dimensional HWID tolerance
+ * (hwid_min_matches: 4 = exact match, 3 = tolerate 1 replaced hardware component).
+ */
+int32_t aegis_verify_license_ex(
+    const uint8_t pubkey_32[32],
+    const char *product_id,
+    const char *armored_license,
+    uint64_t required_features,
+    uint64_t last_seen_unix,
+    uint8_t hwid_min_matches,
+    AegisLicenseInfoC *out_info
+);
+
+/**
  * Verifies a Base64 online Challenge-Response SignedReceipt (`ARC1`) returned by aegis-server.
  * Prevents local fake servers and replay attacks, and optionally unmasks the session-bound
  * 32-byte `.avm` decryption key into `out_vm_key_32` (`*out_has_vm_key = 1`).

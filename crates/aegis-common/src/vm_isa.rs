@@ -239,77 +239,117 @@ fn eval_cond(rflags: u64, cond: u8) -> bool {
     }
 }
 
+pub const IDENTITY_REG_MAP: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Fast position-dependent SplitMix-style rolling byte mask for dynamic bytecode decoding.
+/// Returns `0` when `seed == 0` (unmasked legacy mode).
 #[inline(always)]
-fn read_u8(code: &[u8], pc: &mut usize) -> Option<u8> {
-    if *pc >= code.len() {
+pub const fn rolling_mask(seed: u64, pc: usize) -> u8 {
+    if seed == 0 {
+        return 0;
+    }
+    let mut z = seed.wrapping_add((pc as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) & 0xFF) as u8
+}
+
+/// Applies the position-dependent rolling keystream in-place (symmetric mask/unmask).
+pub fn apply_rolling_mask(seed: u64, data: &mut [u8]) {
+    if seed == 0 {
+        return;
+    }
+    let mut i = 0usize;
+    while i < data.len() {
+        data[i] ^= rolling_mask(seed, i);
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn read_u8(code: &[u8], pc: &mut usize, seed: u64) -> Option<u8> {
+    let idx = *pc;
+    if idx >= code.len() {
         return None;
     }
-    let v = code[*pc];
-    *pc += 1;
+    let v = code[idx] ^ rolling_mask(seed, idx);
+    *pc = idx + 1;
     Some(v)
 }
 
 #[inline(always)]
-fn read_u16(code: &[u8], pc: &mut usize) -> Option<u16> {
-    if *pc + 2 > code.len() {
-        return None;
-    }
-    let v = u16::from_le_bytes([code[*pc], code[*pc + 1]]);
-    *pc += 2;
-    Some(v)
+fn read_reg(code: &[u8], pc: &mut usize, seed: u64, reg_map: &[u8; 16]) -> Option<usize> {
+    let wire = (read_u8(code, pc, seed)? & 0x0F) as usize;
+    Some((reg_map[wire] & 0x0F) as usize)
 }
 
 #[inline(always)]
-fn read_u32(code: &[u8], pc: &mut usize) -> Option<u32> {
-    if *pc + 4 > code.len() {
-        return None;
-    }
-    let v = u32::from_le_bytes([code[*pc], code[*pc + 1], code[*pc + 2], code[*pc + 3]]);
-    *pc += 4;
-    Some(v)
+fn read_u16(code: &[u8], pc: &mut usize, seed: u64) -> Option<u16> {
+    let b0 = read_u8(code, pc, seed)?;
+    let b1 = read_u8(code, pc, seed)?;
+    Some(u16::from_le_bytes([b0, b1]))
 }
 
 #[inline(always)]
-fn read_u64(code: &[u8], pc: &mut usize) -> Option<u64> {
-    if *pc + 8 > code.len() {
-        return None;
-    }
-    let v = u64::from_le_bytes([
-        code[*pc],
-        code[*pc + 1],
-        code[*pc + 2],
-        code[*pc + 3],
-        code[*pc + 4],
-        code[*pc + 5],
-        code[*pc + 6],
-        code[*pc + 7],
-    ]);
-    *pc += 8;
-    Some(v)
+fn read_u32(code: &[u8], pc: &mut usize, seed: u64) -> Option<u32> {
+    let b0 = read_u8(code, pc, seed)?;
+    let b1 = read_u8(code, pc, seed)?;
+    let b2 = read_u8(code, pc, seed)?;
+    let b3 = read_u8(code, pc, seed)?;
+    Some(u32::from_le_bytes([b0, b1, b2, b3]))
 }
 
-/// Executes decrypted VM bytecode against `ctx` using the per-block randomized `opcode_decode_map`.
+#[inline(always)]
+fn read_u64(code: &[u8], pc: &mut usize, seed: u64) -> Option<u64> {
+    let b0 = read_u8(code, pc, seed)?;
+    let b1 = read_u8(code, pc, seed)?;
+    let b2 = read_u8(code, pc, seed)?;
+    let b3 = read_u8(code, pc, seed)?;
+    let b4 = read_u8(code, pc, seed)?;
+    let b5 = read_u8(code, pc, seed)?;
+    let b6 = read_u8(code, pc, seed)?;
+    let b7 = read_u8(code, pc, seed)?;
+    Some(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+}
+
+/// Legacy wrapper executing VM bytecode with identity register map and no rolling mask.
 ///
 /// # Safety
-/// `MemOp`, `PushReg`, `PopReg`, and `PushImm32` dereference addresses computed from `ctx.regs`.
-/// Callers must ensure `ctx` holds valid native memory/stack pointers when executing memory/stack ops.
+/// Same requirements as [`execute_vm_hardened`].
 pub unsafe fn execute_vm(
     ctx: &mut VmContext,
     bytecode: &[u8],
     opcode_decode_map: &[u8; VM_OPCODE_COUNT],
 ) -> bool {
-    execute_vm_inner(ctx, bytecode, opcode_decode_map).is_some()
+    execute_vm_hardened(ctx, bytecode, opcode_decode_map, &IDENTITY_REG_MAP, 0)
+}
+
+/// Executes VM bytecode with randomized opcode map, randomized virtual register bijection
+/// (`reg_decode_map`), and on-the-fly position-dependent rolling byte decryption (`rolling_seed`).
+///
+/// # Safety
+/// `MemOp`, `PushReg`, `PopReg`, and `PushImm32` dereference addresses computed from `ctx.regs`.
+pub unsafe fn execute_vm_hardened(
+    ctx: &mut VmContext,
+    bytecode: &[u8],
+    opcode_decode_map: &[u8; VM_OPCODE_COUNT],
+    reg_decode_map: &[u8; 16],
+    rolling_seed: u64,
+) -> bool {
+    execute_vm_inner(ctx, bytecode, opcode_decode_map, reg_decode_map, rolling_seed).is_some()
 }
 
 unsafe fn execute_vm_inner(
     ctx: &mut VmContext,
     bytecode: &[u8],
     opcode_decode_map: &[u8; VM_OPCODE_COUNT],
+    reg_map: &[u8; 16],
+    seed: u64,
 ) -> Option<()> {
     let mut pc = 0usize;
 
     while pc < bytecode.len() {
-        let wire_op = read_u8(bytecode, &mut pc)? as usize;
+        let wire_op = read_u8(bytecode, &mut pc, seed)? as usize;
         if wire_op >= VM_OPCODE_COUNT {
             return None;
         }
@@ -319,158 +359,158 @@ unsafe fn execute_vm_inner(
             0 => {}              // Nop
             1 => return Some(()), // Exit
             2 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u64(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u64(bytecode, &mut pc, seed)?;
                 ctx.regs[dst] = imm;
             }
             3 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u32(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u32(bytecode, &mut pc, seed)?;
                 ctx.regs[dst] = imm as u64;
             }
             4 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 ctx.regs[dst] = ctx.regs[src];
             }
             5 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 ctx.regs[dst] = (ctx.regs[src] as u32) as u64;
             }
             6 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let (lhs, rhs) = (ctx.regs[dst], ctx.regs[src]);
                 set_add_flags_64(&mut ctx.rflags, lhs, rhs);
                 ctx.regs[dst] = lhs.wrapping_add(rhs);
             }
             7 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let (lhs, rhs) = (ctx.regs[dst] as u32, ctx.regs[src] as u32);
                 set_add_flags_32(&mut ctx.rflags, lhs, rhs);
                 ctx.regs[dst] = lhs.wrapping_add(rhs) as u64;
             }
             8 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u64(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u64(bytecode, &mut pc, seed)?;
                 let lhs = ctx.regs[dst];
                 set_add_flags_64(&mut ctx.rflags, lhs, imm);
                 ctx.regs[dst] = lhs.wrapping_add(imm);
             }
             9 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u32(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u32(bytecode, &mut pc, seed)?;
                 let lhs = ctx.regs[dst] as u32;
                 set_add_flags_32(&mut ctx.rflags, lhs, imm);
                 ctx.regs[dst] = lhs.wrapping_add(imm) as u64;
             }
             10 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let (lhs, rhs) = (ctx.regs[dst], ctx.regs[src]);
                 set_sub_flags_64(&mut ctx.rflags, lhs, rhs);
                 ctx.regs[dst] = lhs.wrapping_sub(rhs);
             }
             11 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let (lhs, rhs) = (ctx.regs[dst] as u32, ctx.regs[src] as u32);
                 set_sub_flags_32(&mut ctx.rflags, lhs, rhs);
                 ctx.regs[dst] = lhs.wrapping_sub(rhs) as u64;
             }
             12 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u64(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u64(bytecode, &mut pc, seed)?;
                 let lhs = ctx.regs[dst];
                 set_sub_flags_64(&mut ctx.rflags, lhs, imm);
                 ctx.regs[dst] = lhs.wrapping_sub(imm);
             }
             13 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u32(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u32(bytecode, &mut pc, seed)?;
                 let lhs = ctx.regs[dst] as u32;
                 set_sub_flags_32(&mut ctx.rflags, lhs, imm);
                 ctx.regs[dst] = lhs.wrapping_sub(imm) as u64;
             }
             14 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 ctx.regs[dst] = (ctx.regs[dst] as i64).wrapping_mul(ctx.regs[src] as i64) as u64;
             }
             15 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 ctx.regs[dst] =
                     ((ctx.regs[dst] as i32).wrapping_mul(ctx.regs[src] as i32) as u32) as u64;
             }
             16 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u32(bytecode, &mut pc)? as i32;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u32(bytecode, &mut pc, seed)? as i32;
                 ctx.regs[dst] = ((ctx.regs[src] as i32).wrapping_mul(imm) as u32) as u64;
             }
             17 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let res = ctx.regs[dst] ^ ctx.regs[src];
                 set_logic_flags_64(&mut ctx.rflags, res);
                 ctx.regs[dst] = res;
             }
             18 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let res = (ctx.regs[dst] as u32) ^ (ctx.regs[src] as u32);
                 set_logic_flags_32(&mut ctx.rflags, res);
                 ctx.regs[dst] = res as u64;
             }
             19 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u32(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u32(bytecode, &mut pc, seed)?;
                 let res = (ctx.regs[dst] as u32) ^ imm;
                 set_logic_flags_32(&mut ctx.rflags, res);
                 ctx.regs[dst] = res as u64;
             }
             20 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let res = ctx.regs[dst] & ctx.regs[src];
                 set_logic_flags_64(&mut ctx.rflags, res);
                 ctx.regs[dst] = res;
             }
             21 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let res = (ctx.regs[dst] as u32) & (ctx.regs[src] as u32);
                 set_logic_flags_32(&mut ctx.rflags, res);
                 ctx.regs[dst] = res as u64;
             }
             22 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u32(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u32(bytecode, &mut pc, seed)?;
                 let res = (ctx.regs[dst] as u32) & imm;
                 set_logic_flags_32(&mut ctx.rflags, res);
                 ctx.regs[dst] = res as u64;
             }
             23 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let res = ctx.regs[dst] | ctx.regs[src];
                 set_logic_flags_64(&mut ctx.rflags, res);
                 ctx.regs[dst] = res;
             }
             24 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let res = (ctx.regs[dst] as u32) | (ctx.regs[src] as u32);
                 set_logic_flags_32(&mut ctx.rflags, res);
                 ctx.regs[dst] = res as u64;
             }
             25 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
-                let cnt = read_u8(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
+                let cnt = read_u8(bytecode, &mut pc, seed)?;
                 if is_64 {
                     let res = ctx.regs[dst].wrapping_shl((cnt & 63) as u32);
                     set_logic_flags_64(&mut ctx.rflags, res);
@@ -482,9 +522,9 @@ unsafe fn execute_vm_inner(
                 }
             }
             26 => {
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
-                let cnt = read_u8(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
+                let cnt = read_u8(bytecode, &mut pc, seed)?;
                 if is_64 {
                     let res = ctx.regs[dst].wrapping_shr((cnt & 63) as u32);
                     set_logic_flags_64(&mut ctx.rflags, res);
@@ -497,9 +537,9 @@ unsafe fn execute_vm_inner(
             }
             27 => {
                 // CmpRegReg / TestRegReg (mode bit0 = is_64, bit1 = is_test)
-                let lhs = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let rhs = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let mode = read_u8(bytecode, &mut pc)?;
+                let lhs = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let rhs = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let mode = read_u8(bytecode, &mut pc, seed)?;
                 let is_64 = (mode & 1) != 0;
                 let is_test = (mode & 2) != 0;
                 if is_test {
@@ -518,9 +558,9 @@ unsafe fn execute_vm_inner(
                 }
             }
             28 => {
-                let lhs = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
-                let imm = read_u32(bytecode, &mut pc)? as i32;
+                let lhs = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
+                let imm = read_u32(bytecode, &mut pc, seed)? as i32;
                 if is_64 {
                     set_sub_flags_64(&mut ctx.rflags, ctx.regs[lhs], (imm as i64) as u64);
                 } else {
@@ -528,30 +568,32 @@ unsafe fn execute_vm_inner(
                 }
             }
             29 => {
-                let target = read_u16(bytecode, &mut pc)? as usize;
+                let target = read_u16(bytecode, &mut pc, seed)? as usize;
                 pc = target;
             }
             30 => {
-                let cond = read_u8(bytecode, &mut pc)?;
-                let target = read_u16(bytecode, &mut pc)? as usize;
+                let cond = read_u8(bytecode, &mut pc, seed)?;
+                let target = read_u16(bytecode, &mut pc, seed)? as usize;
                 if eval_cond(ctx.rflags, cond) {
                     pc = target;
                 }
             }
             31 => {
-                let kind = read_u8(bytecode, &mut pc)?;
-                let reg = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let base = read_u8(bytecode, &mut pc)?;
-                let index = read_u8(bytecode, &mut pc)?;
-                let scale = read_u8(bytecode, &mut pc)?;
-                let disp = read_u32(bytecode, &mut pc)? as i32;
+                let kind = read_u8(bytecode, &mut pc, seed)?;
+                let reg = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let base_wire = read_u8(bytecode, &mut pc, seed)?;
+                let index_wire = read_u8(bytecode, &mut pc, seed)?;
+                let scale = read_u8(bytecode, &mut pc, seed)?;
+                let disp = read_u32(bytecode, &mut pc, seed)? as i32;
 
                 let mut addr = 0u64;
-                if base < 16 {
-                    addr = addr.wrapping_add(ctx.regs[base as usize]);
+                if base_wire < 16 {
+                    let base = (reg_map[base_wire as usize] & 0x0F) as usize;
+                    addr = addr.wrapping_add(ctx.regs[base]);
                 }
-                if index < 16 {
-                    addr = addr.wrapping_add(ctx.regs[index as usize].wrapping_mul(scale as u64));
+                if index_wire < 16 {
+                    let index = (reg_map[index_wire as usize] & 0x0F) as usize;
+                    addr = addr.wrapping_add(ctx.regs[index].wrapping_mul(scale as u64));
                 }
                 addr = addr.wrapping_add((disp as i64) as u64);
 
@@ -575,7 +617,7 @@ unsafe fn execute_vm_inner(
                         ctx.regs[reg] = (addr as u32) as u64;
                     }
                     MEM_STORE_IMM32 => {
-                        let imm = read_u32(bytecode, &mut pc)?;
+                        let imm = read_u32(bytecode, &mut pc, seed)?;
                         core::ptr::write_unaligned(addr as *mut u32, imm);
                     }
                     MEM_LOAD8_ZX => {
@@ -607,25 +649,25 @@ unsafe fn execute_vm_inner(
             }
             32 => {
                 // XorRegImm64
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u64(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u64(bytecode, &mut pc, seed)?;
                 let res = ctx.regs[dst] ^ imm;
                 set_logic_flags_64(&mut ctx.rflags, res);
                 ctx.regs[dst] = res;
             }
             33 => {
                 // OrRegImm32
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let imm = read_u32(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let imm = read_u32(bytecode, &mut pc, seed)?;
                 let res = (ctx.regs[dst] as u32) | imm;
                 set_logic_flags_32(&mut ctx.rflags, res);
                 ctx.regs[dst] = res as u64;
             }
             34 => {
                 // SarRegImm
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
-                let cnt = read_u8(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
+                let cnt = read_u8(bytecode, &mut pc, seed)?;
                 if is_64 {
                     let res = ((ctx.regs[dst] as i64).wrapping_shr((cnt & 63) as u32)) as u64;
                     set_logic_flags_64(&mut ctx.rflags, res);
@@ -638,9 +680,9 @@ unsafe fn execute_vm_inner(
             }
             35 => {
                 // RolRegImm
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
-                let cnt = read_u8(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
+                let cnt = read_u8(bytecode, &mut pc, seed)?;
                 if is_64 {
                     ctx.regs[dst] = ctx.regs[dst].rotate_left((cnt & 63) as u32);
                 } else {
@@ -649,9 +691,9 @@ unsafe fn execute_vm_inner(
             }
             36 => {
                 // RorRegImm
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
-                let cnt = read_u8(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
+                let cnt = read_u8(bytecode, &mut pc, seed)?;
                 if is_64 {
                     ctx.regs[dst] = ctx.regs[dst].rotate_right((cnt & 63) as u32);
                 } else {
@@ -659,10 +701,10 @@ unsafe fn execute_vm_inner(
                 }
             }
             37 => {
-                // ShiftRegCl (sub_op, dst, is_64) using CL = regs[1] & 0xFF
-                let sub = read_u8(bytecode, &mut pc)?;
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
+                // ShiftRegCl (sub_op, dst, is_64) using hardware CL = regs[1] & 0xFF
+                let sub = read_u8(bytecode, &mut pc, seed)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
                 let cl = (ctx.regs[1] & 0xFF) as u32;
                 if is_64 {
                     let c = cl & 63;
@@ -697,8 +739,8 @@ unsafe fn execute_vm_inner(
             }
             38 => {
                 // NegReg
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
                 if is_64 {
                     let v = ctx.regs[dst];
                     set_sub_flags_64(&mut ctx.rflags, 0, v);
@@ -710,9 +752,9 @@ unsafe fn execute_vm_inner(
                 }
             }
             39 => {
-                // NotReg (bitwise NOT does not modify flags on x86-64)
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
+                // NotReg
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
                 if is_64 {
                     ctx.regs[dst] = !ctx.regs[dst];
                 } else {
@@ -721,9 +763,9 @@ unsafe fn execute_vm_inner(
             }
             40 => {
                 // MovzxReg (dst, src, src_bits: 8 or 16)
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let bits = read_u8(bytecode, &mut pc)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let bits = read_u8(bytecode, &mut pc, seed)?;
                 ctx.regs[dst] = match bits {
                     8 => (ctx.regs[src] as u8) as u64,
                     16 => (ctx.regs[src] as u16) as u64,
@@ -732,10 +774,10 @@ unsafe fn execute_vm_inner(
             }
             41 => {
                 // MovsxReg (dst, src, src_bits: 8/16/32, dst_is_64)
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let bits = read_u8(bytecode, &mut pc)?;
-                let dst_64 = read_u8(bytecode, &mut pc)? != 0;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let bits = read_u8(bytecode, &mut pc, seed)?;
+                let dst_64 = read_u8(bytecode, &mut pc, seed)? != 0;
                 let val_i64 = match bits {
                     8 => (ctx.regs[src] as i8) as i64,
                     16 => (ctx.regs[src] as i16) as i64,
@@ -750,10 +792,10 @@ unsafe fn execute_vm_inner(
             }
             42 => {
                 // Cmovcc (cond, dst, src, is_64)
-                let cond = read_u8(bytecode, &mut pc)?;
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let is_64 = read_u8(bytecode, &mut pc)? != 0;
+                let cond = read_u8(bytecode, &mut pc, seed)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let is_64 = read_u8(bytecode, &mut pc, seed)? != 0;
                 if eval_cond(ctx.rflags, cond) {
                     ctx.regs[dst] = if is_64 {
                         ctx.regs[src]
@@ -761,15 +803,14 @@ unsafe fn execute_vm_inner(
                         (ctx.regs[src] as u32) as u64
                     };
                 } else if !is_64 {
-                    // On x86-64, 32-bit CMOVcc still zero-extends destination upper 32 bits even when false
                     ctx.regs[dst] = (ctx.regs[dst] as u32) as u64;
                 }
             }
             43 => {
                 // TestRegImm (mode: 0 = 32-bit, 1 = 64-bit, 2 = 8-bit)
-                let lhs = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
-                let mode = read_u8(bytecode, &mut pc)?;
-                let imm = read_u32(bytecode, &mut pc)?;
+                let lhs = read_reg(bytecode, &mut pc, seed, reg_map)?;
+                let mode = read_u8(bytecode, &mut pc, seed)?;
+                let imm = read_u32(bytecode, &mut pc, seed)?;
                 match mode {
                     1 => set_logic_flags_64(
                         &mut ctx.rflags,
@@ -790,28 +831,28 @@ unsafe fn execute_vm_inner(
                 }
             }
             44 => {
-                // PushReg (RSP = regs[4])
-                let src = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                // PushReg (hardware RSP = regs[4])
+                let src = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 ctx.regs[4] = ctx.regs[4].wrapping_sub(8);
                 core::ptr::write_unaligned(ctx.regs[4] as *mut u64, ctx.regs[src]);
             }
             45 => {
                 // PopReg
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let v = core::ptr::read_unaligned(ctx.regs[4] as *const u64);
                 ctx.regs[4] = ctx.regs[4].wrapping_add(8);
                 ctx.regs[dst] = v;
             }
             46 => {
-                // PushImm32 (sign-extended to 64-bit)
-                let imm = read_u32(bytecode, &mut pc)? as i32;
+                // PushImm32
+                let imm = read_u32(bytecode, &mut pc, seed)? as i32;
                 ctx.regs[4] = ctx.regs[4].wrapping_sub(8);
                 core::ptr::write_unaligned(ctx.regs[4] as *mut u64, (imm as i64) as u64);
             }
             47 => {
                 // Setcc (cond, dst_reg low byte)
-                let cond = read_u8(bytecode, &mut pc)?;
-                let dst = (read_u8(bytecode, &mut pc)? & 0x0F) as usize;
+                let cond = read_u8(bytecode, &mut pc, seed)?;
+                let dst = read_reg(bytecode, &mut pc, seed, reg_map)?;
                 let bit = if eval_cond(ctx.rflags, cond) { 1u64 } else { 0u64 };
                 ctx.regs[dst] = (ctx.regs[dst] & !0xFF) | bit;
             }
