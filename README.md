@@ -10,7 +10,7 @@ Rust workspace for Windows x64 (`PE32+`) executable/DLL analysis, SDK-marked L3 
 - `crates/aegis-vm` — Marker scanner, `iced-x86` x64-to-VM-IR lifter, constant-splitting + basic-block-shuffling obfuscator, and `.avm` bytecode compiler
 - `crates/aegis-vm-runtime` — Explicitly linkable Rust & C/C++ FFI VM runtime (`rlib` / `cdylib` / `staticlib`, Windows x64 `aegis_vm_runtime.dll` compatible)
 - `crates/aegis-license` — Ed25519 vendor keygen/issuer, SHA-256 hardware fingerprint (HWID) binding, expiration & anti-clock-rollback checks, feature flags, **Signed CRL** (`ACR1`), and C/C++ FFI (`aegis_license.dll`)
-- `crates/aegis-server` — Online Authorization & Licensing Server (`axum` + `tokio` + bundled `SQLite`): Admin API for license issuance/revocation/audit, Client API for seat-enforced activation/heartbeat/deactivation, and `GET /api/v1/crl` Signed CRL endpoint
+- `crates/aegis-server` — Online Authorization & Licensing Server (`axum` + `tokio` + bundled `SQLite`) with embedded single-binary **Web Admin Console** (`GET /`), Admin REST API, Client activation/heartbeat/deactivation API, and `GET /api/v1/crl` Signed CRL endpoint
 - `crates/aegis-cli` — Unified CLI (`aegis-pack inspect [--deep|--json]`, `aegis-pack vm-compile`, `aegis-pack vm-run`, `aegis-pack license ...`)
 - `tests/fixtures` — Sample C fixtures for Windows x64 EXE and DLL verification
 

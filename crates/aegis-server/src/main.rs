@@ -57,6 +57,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let store = AuthStore::open(&args.db)?;
     println!("Aegis Authorization Server starting on http://{}", args.bind);
+    println!("  Web Console:     http://{}/", args.bind);
     println!("  SQLite DB:       {}", args.db.display());
     println!("  Vendor PubKey:   {}", keypair.public_key_base64());
 

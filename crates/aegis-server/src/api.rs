@@ -6,12 +6,16 @@ use aegis_license::{
     LICENSE_VERSION,
 };
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+const WEB_INDEX_HTML: &str = include_str!("../web/index.html");
+const WEB_STYLES_CSS: &str = include_str!("../web/styles.css");
+const WEB_APP_JS: &str = include_str!("../web/app.js");
 
 #[derive(Clone)]
 pub struct AppState {
@@ -22,6 +26,10 @@ pub struct AppState {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        // Embedded Web Admin Console
+        .route("/", get(serve_index))
+        .route("/assets/styles.css", get(serve_styles))
+        .route("/assets/app.js", get(serve_app_js))
         .route("/health", get(health))
         .route("/api/v1/crl", get(get_signed_crl))
         // Client runtime endpoints
@@ -37,6 +45,21 @@ pub fn build_router(state: AppState) -> Router {
             delete(admin_deactivate_seat),
         )
         .with_state(state)
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(WEB_INDEX_HTML)
+}
+
+async fn serve_styles() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], WEB_STYLES_CSS)
+}
+
+async fn serve_app_js() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "application/javascript; charset=utf-8")],
+        WEB_APP_JS,
+    )
 }
 
 #[derive(Debug)]

@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aegis Authorization Console</title>
+  <meta name="description" content="Ed25519 software license issuance, seat activation management, Signed CRL distribution, and live client verification console." />
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">AE</div>
+        <div>
+          <h1 class="brand-title">Aegis Auth<span class="brand-sub">Authorization Console</span></h1>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" id="nav-tabs" aria-label="Console views">
+        <button class="nav-tab active" data-view="licenses" id="tab-licenses">授权管理</button>
+        <button class="nav-tab" data-view="crl" id="tab-crl">签名吊销表 (CRL)</button>
+        <button class="nav-tab" data-view="simulator" id="tab-simulator">客户端激活测试</button>
+      </nav>
+
+      <div class="topbar-actions">
+        <div class="status-chip" id="server-status-chip" title="服务端健康状态">
+          <span class="status-dot" id="server-status-dot"></span>
+          <span id="server-status-text">检测中…</span>
+        </div>
+        <button class="btn btn-secondary btn-sm" id="btn-copy-pubkey" title="复制 Ed25519 公钥">复制公钥</button>
+        <button class="btn btn-ghost btn-sm hidden" id="btn-signout">退出管理</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Admin Login Gate -->
+    <section class="auth-panel hidden" id="auth-gate">
+      <h2>管理员认证</h2>
+      <p>输入启动 <code>aegis-server</code> 时配置的 <code>AEGIS_ADMIN_TOKEN</code> 以管理授权签发、设备席位与吊销列表。</p>
+      <form id="auth-form" class="stack">
+        <div class="form-field">
+          <label for="admin-token-input">Admin Bearer Token</label>
+          <input id="admin-token-input" class="input mono" type="password" placeholder="输入管理员令牌…" autocomplete="current-password" required />
+        </div>
+        <button type="submit" class="btn btn-primary" id="btn-unlock">进入管理控制台</button>
+      </form>
+    </section>
+
+    <!-- Authenticated Console Shell -->
+    <div id="console-shell" class="hidden">
+      <!-- Operational Summary Strip -->
+      <section class="metrics-strip" aria-label="Overview metrics">
+        <div class="metric-item">
+          <div class="metric-label">总签发授权</div>
+          <div class="metric-value" id="metric-total">0</div>
+          <div class="metric-sub" id="metric-total-sub">Ed25519 AEG1</div>
+        </div>
+        <div class="metric-item">
+          <div class="metric-label">有效授权</div>
+          <div class="metric-value" id="metric-active">0</div>
+          <div class="metric-sub">未过期且未吊销</div>
+        </div>
+        <div class="metric-item">
+          <div class="metric-label">已吊销</div>
+          <div class="metric-value" id="metric-revoked">0</div>
+          <div class="metric-sub">已写入 Signed CRL</div>
+        </div>
+        <div class="metric-item">
+          <div class="metric-label">在线激活席位</div>
+          <div class="metric-value" id="metric-seats">0</div>
+          <div class="metric-sub">当前已绑定设备总数</div>
+        </div>
+        <div class="metric-item">
+          <div class="metric-label">CRL 序列号</div>
+          <div class="metric-value" id="metric-crl-seq">-</div>
+          <div class="metric-sub" id="metric-pubkey-short">PubKey: -</div>
+        </div>
+      </section>
+
+      <!-- View 1: Licenses -->
+      <section class="panel" id="view-licenses">
+        <div class="panel-header">
+          <h2 class="panel-title">软件授权列表</h2>
+          <div class="toolbar">
+            <input type="search" id="search-input" class="input input-search" placeholder="搜索 ID / 产品 / 客户 / HWID…" />
+            <select id="filter-status" class="select" aria-label="按状态筛选">
+              <option value="all">全部状态</option>
+              <option value="active">有效</option>
+              <option value="expired">已过期</option>
+              <option value="revoked">已吊销</option>
+            </select>
+            <button class="btn btn-secondary" id="btn-refresh">刷新</button>
+            <button class="btn btn-primary" id="btn-open-issue">+ 签发新授权</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>产品 / 客户</th>
+                <th>有效期</th>
+                <th>席位使用</th>
+                <th>功能位图</th>
+                <th>状态</th>
+                <th style="text-align:right;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="licenses-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- View 2: Signed CRL -->
+      <section class="panel hidden" id="view-crl">
+        <div class="panel-header">
+          <h2 class="panel-title">Ed25519 签名吊销列表 (Signed CRL)</h2>
+          <div class="toolbar">
+            <button class="btn btn-secondary" id="btn-refresh-crl">重新拉取</button>
+            <button class="btn btn-secondary" id="btn-copy-crl">复制 CRL</button>
+            <button class="btn btn-primary" id="btn-download-crl">下载 revoked.crl</button>
+          </div>
+        </div>
+        <div class="two-col">
+          <div class="stack">
+            <h3 class="section-heading">CRL 元数据</h3>
+            <div class="kv-list">
+              <div class="kv-key">序列号 (Sequence)</div>
+              <div class="mono" id="crl-seq">-</div>
+              <div class="kv-key">签发时间</div>
+              <div class="mono" id="crl-issued">-</div>
+              <div class="kv-key">建议下次更新</div>
+              <div class="mono" id="crl-next">-</div>
+              <div class="kv-key">吊销条目数</div>
+              <div class="mono" id="crl-count">0</div>
+              <div class="kv-key">公开端点</div>
+              <div class="mono">GET /api/v1/crl</div>
+            </div>
+            <p class="form-hint" style="margin-top: 12px;">
+              离线客户端可定期下载该文件并调用 <code>LicenseVerifier::with_signed_crl()</code>，自动校验 Ed25519 签名与单调序列号以防止吊销列表回滚。
+            </p>
+          </div>
+          <div class="stack">
+            <h3 class="section-heading">PEM 签名文本 (ACR1)</h3>
+            <pre class="code-block" id="crl-armored-box">加载中…</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Client Simulator -->
+      <section class="panel hidden" id="view-simulator">
+        <div class="panel-header">
+          <h2 class="panel-title">客户端在线激活 / 心跳 / 解绑测试台</h2>
+          <div class="toolbar">
+            <button class="btn btn-secondary btn-sm" id="btn-gen-hwid">生成测试 HWID</button>
+          </div>
+        </div>
+        <div class="two-col">
+          <form id="sim-form" class="stack">
+            <div class="form-field">
+              <label for="sim-product">Product ID</label>
+              <input id="sim-product" class="input mono" placeholder="com.acme.studio.x64" required />
+            </div>
+            <div class="form-field">
+              <label for="sim-hwid">设备 HWID（64 位十六进制，支持连字符）</label>
+              <input id="sim-hwid" class="input mono" placeholder="点击右上角“生成测试 HWID”或粘贴真实 HWID" required />
+            </div>
+            <div class="form-field">
+              <label for="sim-machine">机器名（仅激活时记录）</label>
+              <input id="sim-machine" class="input" value="WIN11-WORKSTATION-01" />
+            </div>
+            <div class="form-field">
+              <label for="sim-license">Armored License 文本</label>
+              <textarea id="sim-license" class="textarea" rows="6" placeholder="-----BEGIN AEGIS LICENSE-----&#10;...&#10;-----END AEGIS LICENSE-----" required></textarea>
+            </div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-primary" id="btn-sim-activate">调用 Activate</button>
+              <button type="button" class="btn btn-secondary" id="btn-sim-heartbeat">调用 Heartbeat</button>
+              <button type="button" class="btn btn-danger" id="btn-sim-deactivate">调用 Deactivate</button>
+            </div>
+          </form>
+          <div class="stack">
+            <h3 class="section-heading">服务端响应结果</h3>
+            <pre class="code-block" id="sim-output">// 等待执行客户端 API 请求…</pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Issue License Modal -->
+  <div class="backdrop hidden" id="issue-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="issue-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="issue-modal-title">签发新的 Ed25519 授权</h3>
+        <button class="btn btn-ghost btn-sm" id="btn-close-issue">关闭</button>
+      </div>
+      <form id="issue-form">
+        <div class="modal-body">
+          <div class="form-grid">
+            <div class="form-field">
+              <label for="issue-product">Product ID *</label>
+              <input id="issue-product" class="input mono" placeholder="com.acme.studio.x64" required />
+            </div>
+            <div class="form-field">
+              <label for="issue-licensee">客户名称 / 邮箱 *</label>
+              <input id="issue-licensee" class="input" placeholder="Acme Corp <ops@acme.com>" required />
+            </div>
+            <div class="form-field">
+              <label for="issue-days">有效天数</label>
+              <input id="issue-days" class="input" type="number" min="1" value="365" />
+            </div>
+            <div class="form-field">
+              <label for="issue-seats">最大设备席位数 (max_seats)</label>
+              <input id="issue-seats" class="input" type="number" min="1" value="1" required />
+            </div>
+            <div class="form-field full">
+              <label class="check-pill" style="width:fit-content;">
+                <input type="checkbox" id="issue-perpetual" />
+                <span>永久授权（Perpetual，永不过期）</span>
+              </label>
+            </div>
+            <div class="form-field full">
+              <label for="issue-features-hex">功能权限位图 (Features Bitmask)</label>
+              <input id="issue-features-hex" class="input mono" value="0x1" />
+              <div class="feature-grid">
+                <label class="check-pill"><input type="checkbox" class="feat-bit" value="1" checked /> Core (0x1)</label>
+                <label class="check-pill"><input type="checkbox" class="feat-bit" value="2" /> Pro (0x2)</label>
+                <label class="check-pill"><input type="checkbox" class="feat-bit" value="4" /> Enterprise (0x4)</label>
+                <label class="check-pill"><input type="checkbox" class="feat-bit" value="8" /> SDK / CLI (0x8)</label>
+                <label class="check-pill"><input type="checkbox" class="feat-bit" value="16" /> Offline CRL (0x10)</label>
+              </div>
+            </div>
+            <div class="form-field full">
+              <label for="issue-hwid">绑定特定机器 HWID（留空表示浮动多席位授权）</label>
+              <input id="issue-hwid" class="input mono" placeholder="可选：64 位十六进制 SHA-256 HWID" />
+            </div>
+            <div class="form-field full">
+              <label for="issue-meta">自定义元数据（每行一条 key=value，可选）</label>
+              <textarea id="issue-meta" class="textarea" rows="2" placeholder="tier=enterprise&#10;order=PO-2026-001"></textarea>
+            </div>
+          </div>
+
+          <div id="issued-result-box" class="stack hidden" style="margin-top:18px;">
+            <h4 class="section-heading">签发成功 — Armored License</h4>
+            <pre class="code-block" id="issued-armored-text"></pre>
+            <div class="toolbar">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-issued">复制授权文本</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-download-issued">下载 .lic 文件</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-send-to-sim">填入测试台 →</button>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" id="btn-cancel-issue">取消</button>
+          <button type="submit" class="btn btn-primary" id="btn-submit-issue">生成并签名</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- License Detail Drawer -->
+  <div class="drawer-backdrop hidden" id="detail-drawer-backdrop">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+      <div class="drawer-header">
+        <h3 id="drawer-title">授权详情</h3>
+        <button class="btn btn-ghost btn-sm" id="btn-close-drawer">关闭</button>
+      </div>
+      <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+  </div>
+
+  <div class="toast-container" id="toast-container" aria-live="polite"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

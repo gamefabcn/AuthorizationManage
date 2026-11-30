@@ -252,4 +252,37 @@ mod tests {
             Err(LicenseError::Revoked { license_id: lic_id })
         );
     }
+
+    #[tokio::test]
+    async fn test_web_console_assets_served() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let app = build_router(AppState {
+            store,
+            keypair: Arc::new(VendorKeyPair::generate()),
+            admin_token: Arc::new("tok".into()),
+        });
+
+        for (uri, expected_ct, needle) in [
+            ("/", "text/html", "Aegis Authorization Console"),
+            ("/assets/styles.css", "text/css", "--bg-canvas"),
+            ("/assets/app.js", "application/javascript", "/api/v1/admin/licenses"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "route {} failed", uri);
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(ct.contains(expected_ct), "unexpected content-type {}", ct);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            assert!(text.contains(needle), "missing {} in {}", needle, uri);
+        }
+    }
 }
