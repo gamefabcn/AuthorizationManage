@@ -62,7 +62,7 @@ pub struct VmBlockDesc {
     pub resume_rva: u32,
     pub bytecode_offset: u32,
     pub bytecode_size: u32,
-    /// Maps wire opcode (0..32) -> canonical `VmOpcode` discriminant (0..32).
-    pub opcode_decode_map: [u8; 32],
+    /// Maps wire opcode (0..48) -> canonical `VmOpcode` discriminant (0..48).
+    pub opcode_decode_map: [u8; 48],
     pub nonce: [u8; 12],
 }

@@ -21,6 +21,10 @@
         ".byte 0xEB, 0x0E\n\t"                   \
         ".ascii \"AEGIS_VM_END__\"\n\t"          \
         ::: "memory")
+
+/* Prevents the compiler from hoisting/sinking expressions across VM boundaries */
+#define AEGIS_VM_BARRIER(var)                    \
+    __asm__ __volatile__("" : "+r"(var) :: "memory")
 #else
 #error "AEGIS_SDK_H currently requires GCC or Clang inline assembly on x86-64"
 #endif

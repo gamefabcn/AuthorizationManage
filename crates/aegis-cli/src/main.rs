@@ -4,7 +4,8 @@ use aegis_license::{
     LicensePayload, LicenseVerifier, SignedLicense, VendorKeyPair, LICENSE_VERSION,
 };
 use aegis_pe::{inspect_pe64, parse_pe64};
-use aegis_vm::{compiler, lifter, scanner};
+use aegis_vm::{compiler, lifter, obfuscate, scanner};
+use aegis_vm_runtime::{execute_win64_call, AvmPackage};
 use clap::{Parser, Subcommand};
 use rand::Rng;
 use std::fs;
@@ -15,7 +16,7 @@ use std::process;
 #[command(
     name = "aegis-pack",
     version,
-    about = "Rust x64 PE32+ analyzer, L3 VM bytecode compiler, and Ed25519 Authorization Manager"
+    about = "Rust x64 PE32+ analyzer, L3 VM bytecode compiler/runtime, and Ed25519 Authorization Manager"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,13 +30,39 @@ enum Commands {
         /// Path to the PE32+ EXE or DLL
         input: PathBuf,
     },
-    /// Scan AEGIS_VM_START/END markers, lift x64 code to VM IR, and compile randomized bytecode
+    /// Scan AEGIS_VM_START/END markers, lift x64 code to VM IR, optionally obfuscate, and emit .avm packages
     VmCompile {
         /// Path to the PE32+ EXE or DLL compiled with aegis-sdk markers
         input: PathBuf,
-        /// Optional output path to write serialized VM bytecode
+        /// Apply constant splitting and basic-block shuffling obfuscation passes
+        #[arg(long)]
+        obfuscate: bool,
+        /// Optional output path to write the first compiled .avm package
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Optional output path to write the 32-byte ChaCha20 key (hex)
+        #[arg(long)]
+        key_out: Option<PathBuf>,
+    },
+    /// Execute a compiled .avm bytecode package in aegis-vm-runtime (Windows x64 calling convention)
+    VmRun {
+        /// Path to .avm package file
+        package: PathBuf,
+        /// Path to 32-byte key file (hex/base64) or raw key string
+        #[arg(long)]
+        key: String,
+        /// Argument 0 (RCX) in decimal or 0x hex
+        #[arg(long, default_value = "0")]
+        arg0: String,
+        /// Argument 1 (RDX) in decimal or 0x hex
+        #[arg(long, default_value = "0")]
+        arg1: String,
+        /// Argument 2 (R8) in decimal or 0x hex
+        #[arg(long, default_value = "0")]
+        arg2: String,
+        /// Argument 3 (R9) in decimal or 0x hex
+        #[arg(long, default_value = "0")]
+        arg3: String,
     },
     /// Manage Ed25519 vendor keys, machine HWIDs, and software licenses
     License {
@@ -129,7 +156,20 @@ fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
         Commands::Inspect { input } => cmd_inspect(&input),
-        Commands::VmCompile { input, output } => cmd_vm_compile(&input, output.as_deref()),
+        Commands::VmCompile {
+            input,
+            obfuscate,
+            output,
+            key_out,
+        } => cmd_vm_compile(&input, obfuscate, output.as_deref(), key_out.as_deref()),
+        Commands::VmRun {
+            package,
+            key,
+            arg0,
+            arg1,
+            arg2,
+            arg3,
+        } => cmd_vm_run(&package, &key, &arg0, &arg1, &arg2, &arg3),
         Commands::License { action } => cmd_license(action),
     };
 
@@ -421,7 +461,9 @@ fn cmd_inspect(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_vm_compile(
     path: &PathBuf,
+    enable_obfuscate: bool,
     output: Option<&Path>,
+    key_out: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let raw = fs::read(path)?;
     let pe = parse_pe64(&raw)?;
@@ -429,7 +471,7 @@ fn cmd_vm_compile(
     let mut master_key = [0u8; 32];
     rand::thread_rng().fill(&mut master_key);
 
-    let mut all_bytecode = Vec::new();
+    let mut first_avm: Option<Vec<u8>> = None;
     let mut compiled_count = 0usize;
 
     for (idx, sec) in pe.sections.iter().enumerate() {
@@ -441,21 +483,34 @@ fn cmd_vm_compile(
             let code = &sec.data[r.code_offset..r.end_offset];
             match lifter::lift_x64_region(code, r.code_rva as u64) {
                 Ok(ir) => {
-                    let block = compiler::compile_vm_ir(&ir, &master_key);
+                    let final_ir = if enable_obfuscate {
+                        obfuscate::obfuscate_vm_ir(&ir)
+                    } else {
+                        ir.clone()
+                    };
+                    let block = compiler::compile_vm_ir(&final_ir, &master_key);
                     let mut decrypted = block.encrypted_bytecode.clone();
                     chacha20_apply(&master_key, &block.nonce, 1, &mut decrypted);
                     assert_eq!(decrypted, block.plaintext_bytecode);
 
+                    let avm_bytes = block.to_avm_bytes();
                     compiled_count += 1;
                     println!(
-                        "[OK] Block #{} (RVA {:#010x}, {} x64 bytes -> {} IR ops -> {} encrypted VM bytes)",
+                        "[OK] Block #{} (RVA {:#010x}, {} x64 bytes -> {} IR ops{} -> {} AVM bytes)",
                         compiled_count,
                         r.code_rva,
                         code.len(),
-                        ir.len(),
-                        block.encrypted_bytecode.len()
+                        final_ir.len(),
+                        if enable_obfuscate {
+                            format!(" [obfuscated from {}]", ir.len())
+                        } else {
+                            String::new()
+                        },
+                        avm_bytes.len()
                     );
-                    all_bytecode.extend_from_slice(&block.encrypted_bytecode);
+                    if first_avm.is_none() {
+                        first_avm = Some(avm_bytes);
+                    }
                 }
                 Err(e) => {
                     eprintln!(
@@ -468,13 +523,37 @@ fn cmd_vm_compile(
     }
 
     println!("Compiled {} VM block(s) successfully.", compiled_count);
-    if let Some(out_path) = output {
-        fs::write(out_path, &all_bytecode)?;
-        println!(
-            "Wrote {} bytes of encrypted VM bytecode to {}",
-            all_bytecode.len(),
-            out_path.display()
-        );
+    if let (Some(out_path), Some(avm)) = (output, first_avm) {
+        fs::write(out_path, &avm)?;
+        println!("Wrote {} bytes (.avm package) to {}", avm.len(), out_path.display());
     }
+    if let Some(kpath) = key_out {
+        let hex: String = master_key.iter().map(|b| format!("{:02x}", b)).collect();
+        fs::write(kpath, format!("{}\n", hex))?;
+        println!("Wrote 32-byte ChaCha20 key (hex) to {}", kpath.display());
+    }
+    Ok(())
+}
+
+fn cmd_vm_run(
+    package_path: &PathBuf,
+    key_arg: &str,
+    arg0: &str,
+    arg1: &str,
+    arg2: &str,
+    arg3: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = fs::read(package_path)?;
+    let pkg = AvmPackage::decode(&raw)?;
+    let key = load_key_32(key_arg)?;
+    let a0 = parse_u64_mask(arg0)?;
+    let a1 = parse_u64_mask(arg1)?;
+    let a2 = parse_u64_mask(arg2)?;
+    let a3 = parse_u64_mask(arg3)?;
+
+    let rax = execute_win64_call(&pkg, &key, a0, a1, a2, a3)?;
+    println!("VM executed successfully:");
+    println!("  Args: RCX={:#x}, RDX={:#x}, R8={:#x}, R9={:#x}", a0, a1, a2, a3);
+    println!("  RAX:  {:#018x} ({})", rax, rax);
     Ok(())
 }

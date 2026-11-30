@@ -1,4 +1,4 @@
-//! Compiles `VmIr` into randomized-opcode encrypted bytecode and builds x64 VM entry trampolines.
+//! Compiles `VmIr` into randomized-opcode encrypted bytecode and `.avm` binary packages.
 
 use crate::lifter::VmIr;
 use aegis_common::crypto::chacha20_apply;
@@ -6,22 +6,39 @@ use aegis_common::vm_isa::{VmOpcode, VM_OPCODE_COUNT};
 use rand::seq::SliceRandom;
 use rand::Rng;
 
+pub const AVM_MAGIC: [u8; 4] = *b"AVM1";
+
 pub struct CompiledVmBlock {
-    /// Encrypted bytecode ready to embed in `.aegis`.
+    /// Encrypted bytecode ready to embed or distribute in an `.avm` package.
     pub encrypted_bytecode: Vec<u8>,
     /// Plaintext bytecode (useful for unit testing).
     pub plaintext_bytecode: Vec<u8>,
-    /// Wire opcode -> canonical opcode map (stored in `VmBlockDesc`).
+    /// Wire opcode (0..48) -> canonical opcode (0..48) map.
     pub opcode_decode_map: [u8; VM_OPCODE_COUNT],
     /// Per-block ChaCha20 nonce.
     pub nonce: [u8; 12],
 }
 
-/// Encodes `ir` with a freshly randomized opcode permutation and encrypts it using `master_key`.
+impl CompiledVmBlock {
+    /// Serializes into a portable `.avm` binary package:
+    /// `AVM1 (4) | version (u16=1) | opcode_count (u16=48) | nonce (12) | decode_map (48) | len (u32) | ciphertext`
+    pub fn to_avm_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + 2 + 2 + 12 + VM_OPCODE_COUNT + 4 + self.encrypted_bytecode.len());
+        out.extend_from_slice(&AVM_MAGIC);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(VM_OPCODE_COUNT as u16).to_le_bytes());
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.opcode_decode_map);
+        out.extend_from_slice(&(self.encrypted_bytecode.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.encrypted_bytecode);
+        out
+    }
+}
+
+/// Encodes `ir` with a freshly randomized 48-opcode permutation and encrypts it using `master_key`.
 pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
     let mut rng = rand::thread_rng();
 
-    // Build random permutation: canonical -> wire and wire -> canonical
     let mut decode_map = [0u8; VM_OPCODE_COUNT];
     for (i, slot) in decode_map.iter_mut().enumerate() {
         *slot = i as u8;
@@ -35,10 +52,9 @@ pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
 
     let enc = |op: VmOpcode| -> u8 { encode_map[op as usize] };
 
-    // Pass 1: emit bytecode with placeholder u16 branch targets, recording IR index -> byte offset
     let mut bytecode = Vec::new();
     let mut ir_offsets = Vec::with_capacity(ir.len());
-    let mut patch_sites: Vec<(usize, usize)> = Vec::new(); // (byte_pos_of_u16, target_ir_idx)
+    let mut patch_sites: Vec<(usize, usize)> = Vec::new();
 
     for instr in ir {
         ir_offsets.push(bytecode.len());
@@ -136,6 +152,11 @@ pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
                 bytecode.push(d);
                 bytecode.extend_from_slice(&imm.to_le_bytes());
             }
+            VmIr::XorRegImm64(d, imm) => {
+                bytecode.push(enc(VmOpcode::XorRegImm64));
+                bytecode.push(d);
+                bytecode.extend_from_slice(&imm.to_le_bytes());
+            }
             VmIr::AndRegReg64(d, s) => {
                 bytecode.push(enc(VmOpcode::AndRegReg64));
                 bytecode.push(d);
@@ -161,6 +182,11 @@ pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
                 bytecode.push(d);
                 bytecode.push(s);
             }
+            VmIr::OrRegImm32(d, imm) => {
+                bytecode.push(enc(VmOpcode::OrRegImm32));
+                bytecode.push(d);
+                bytecode.extend_from_slice(&imm.to_le_bytes());
+            }
             VmIr::ShlRegImm(d, is64, cnt) => {
                 bytecode.push(enc(VmOpcode::ShlRegImm));
                 bytecode.push(d);
@@ -172,6 +198,65 @@ pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
                 bytecode.push(d);
                 bytecode.push(is64 as u8);
                 bytecode.push(cnt);
+            }
+            VmIr::SarRegImm(d, is64, cnt) => {
+                bytecode.push(enc(VmOpcode::SarRegImm));
+                bytecode.push(d);
+                bytecode.push(is64 as u8);
+                bytecode.push(cnt);
+            }
+            VmIr::RolRegImm(d, is64, cnt) => {
+                bytecode.push(enc(VmOpcode::RolRegImm));
+                bytecode.push(d);
+                bytecode.push(is64 as u8);
+                bytecode.push(cnt);
+            }
+            VmIr::RorRegImm(d, is64, cnt) => {
+                bytecode.push(enc(VmOpcode::RorRegImm));
+                bytecode.push(d);
+                bytecode.push(is64 as u8);
+                bytecode.push(cnt);
+            }
+            VmIr::ShiftRegCl(sub, d, is64) => {
+                bytecode.push(enc(VmOpcode::ShiftRegCl));
+                bytecode.push(sub);
+                bytecode.push(d);
+                bytecode.push(is64 as u8);
+            }
+            VmIr::NegReg(d, is64) => {
+                bytecode.push(enc(VmOpcode::NegReg));
+                bytecode.push(d);
+                bytecode.push(is64 as u8);
+            }
+            VmIr::NotReg(d, is64) => {
+                bytecode.push(enc(VmOpcode::NotReg));
+                bytecode.push(d);
+                bytecode.push(is64 as u8);
+            }
+            VmIr::MovzxReg(d, s, bits) => {
+                bytecode.push(enc(VmOpcode::MovzxReg));
+                bytecode.push(d);
+                bytecode.push(s);
+                bytecode.push(bits);
+            }
+            VmIr::MovsxReg(d, s, bits, d64) => {
+                bytecode.push(enc(VmOpcode::MovsxReg));
+                bytecode.push(d);
+                bytecode.push(s);
+                bytecode.push(bits);
+                bytecode.push(d64 as u8);
+            }
+            VmIr::Cmovcc(cond, d, s, is64) => {
+                bytecode.push(enc(VmOpcode::Cmovcc));
+                bytecode.push(cond);
+                bytecode.push(d);
+                bytecode.push(s);
+                bytecode.push(is64 as u8);
+            }
+            VmIr::Setcc(cond, d) => {
+                bytecode.push(enc(VmOpcode::Setcc));
+                bytecode.push(cond);
+                bytecode.push(d);
             }
             VmIr::CmpRegReg(l, r, is64) => {
                 bytecode.push(enc(VmOpcode::CmpRegReg));
@@ -189,6 +274,24 @@ pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
                 bytecode.push(enc(VmOpcode::CmpRegImm));
                 bytecode.push(l);
                 bytecode.push(is64 as u8);
+                bytecode.extend_from_slice(&imm.to_le_bytes());
+            }
+            VmIr::TestRegImm(l, mode, imm) => {
+                bytecode.push(enc(VmOpcode::TestRegImm));
+                bytecode.push(l);
+                bytecode.push(mode);
+                bytecode.extend_from_slice(&imm.to_le_bytes());
+            }
+            VmIr::PushReg(r) => {
+                bytecode.push(enc(VmOpcode::PushReg));
+                bytecode.push(r);
+            }
+            VmIr::PopReg(r) => {
+                bytecode.push(enc(VmOpcode::PopReg));
+                bytecode.push(r);
+            }
+            VmIr::PushImm32(imm) => {
+                bytecode.push(enc(VmOpcode::PushImm32));
                 bytecode.extend_from_slice(&imm.to_le_bytes());
             }
             VmIr::Jmp(target_ir) => {
@@ -225,7 +328,6 @@ pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
         }
     }
 
-    // Pass 2: patch u16 jump targets
     for (byte_pos, target_ir) in patch_sites {
         let target_offset = ir_offsets[target_ir] as u16;
         let bytes = target_offset.to_le_bytes();
@@ -245,32 +347,4 @@ pub fn compile_vm_ir(ir: &[VmIr], master_key: &[u8; 32]) -> CompiledVmBlock {
         opcode_decode_map: decode_map,
         nonce,
     }
-}
-
-/// Builds the 10-byte x64 trampoline (`push imm32 (block_id); jmp rel32 (stub_vm_entry_rva)`)
-/// and fills the remaining bytes of the replaced region with `0xCC` (`int3`) / random junk.
-pub fn build_vm_trampoline(
-    region_start_rva: u32,
-    total_region_len: usize,
-    block_id: u32,
-    stub_vm_entry_rva: u32,
-) -> Vec<u8> {
-    assert!(
-        total_region_len >= 10,
-        "VM region must be at least 10 bytes (markers alone are 32 bytes)"
-    );
-    let mut patch = vec![0xCCu8; total_region_len];
-
-    // 5 bytes: push imm32 (68 <id:u32>) -> pushes zero-extended block_id onto stack
-    patch[0] = 0x68;
-    patch[1..5].copy_from_slice(&block_id.to_le_bytes());
-
-    // 5 bytes: jmp rel32 (E9 <rel32>)
-    // rel32 is relative to RIP after the jmp instruction (region_start_rva + 10)
-    let next_rva = region_start_rva as i64 + 10;
-    let rel32 = (stub_vm_entry_rva as i64 - next_rva) as i32;
-    patch[5] = 0xE9;
-    patch[6..10].copy_from_slice(&rel32.to_le_bytes());
-
-    patch
 }

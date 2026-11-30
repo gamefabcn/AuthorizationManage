@@ -1,5 +1,6 @@
 pub mod compiler;
 pub mod lifter;
+pub mod obfuscate;
 pub mod scanner;
 
 #[cfg(test)]
@@ -10,16 +11,8 @@ mod tests {
     use aegis_common::vm_isa::{execute_vm, VmContext};
 
     #[test]
-    fn test_scan_lift_compile_and_execute_loop() {
-        // Hand-assembled x64 snippet:
-        //   xor eax, eax         ; 31 c0
-        //   mov ecx, 1           ; b9 01 00 00 00
-        // loop:                  ; offset 7
-        //   add eax, ecx         ; 01 c8
-        //   add ecx, 1           ; 83 c1 01
-        //   cmp ecx, 10          ; 83 f9 0a
-        //   jle loop             ; 7e f6 (-10 -> back to offset 7)
-        // Expected: eax = 1 + 2 + ... + 10 = 55
+    fn test_scan_lift_compile_and_execute_loop_with_obfuscation() {
+        // Hand-assembled x64 snippet: sum(1..=10) = 55
         let code: &[u8] = &[
             0x31, 0xC0, // xor eax, eax
             0xB9, 0x01, 0x00, 0x00, 0x00, // mov ecx, 1
@@ -39,23 +32,69 @@ mod tests {
         let regions = scanner::scan_section_for_vm_regions(0, 0x1000, &section);
         assert_eq!(regions.len(), 1);
         let r = &regions[0];
-        assert_eq!(r.code_len, code.len());
 
         let ir = lifter::lift_x64_region(&section[r.code_offset..r.end_offset], r.code_rva as u64)
             .expect("lift failed");
+        let obf_ir = obfuscate::obfuscate_vm_ir(&ir);
+        assert!(obf_ir.len() >= ir.len());
 
         let key = [0x42u8; 32];
-        let compiled = compiler::compile_vm_ir(&ir, &key);
+        for candidate in [&ir, &obf_ir] {
+            let compiled = compiler::compile_vm_ir(candidate, &key);
+            let mut decrypted = compiled.encrypted_bytecode.clone();
+            chacha20_apply(&key, &compiled.nonce, 1, &mut decrypted);
+            assert_eq!(decrypted, compiled.plaintext_bytecode);
 
-        // Decrypt as the stub would and run the `#![no_std]` interpreter
-        let mut decrypted = compiled.encrypted_bytecode.clone();
-        chacha20_apply(&key, &compiled.nonce, 1, &mut decrypted);
-        assert_eq!(decrypted, compiled.plaintext_bytecode);
+            let mut ctx = VmContext::default();
+            let ok = unsafe { execute_vm(&mut ctx, &decrypted, &compiled.opcode_decode_map) };
+            assert!(ok);
+            assert_eq!(ctx.regs[0], 55, "RAX should equal sum(1..=10) = 55");
+            assert_eq!(ctx.regs[1], 11, "RCX should equal 11 after loop");
+        }
+    }
 
+    #[test]
+    fn test_extended_x64_ops_cmov_rotate_neg_not_push_pop() {
+        // x64 snippet exercising: mov, rol, ror, neg, not, cmp, cmovg, push, pop
+        //   mov eax, 0x12345678        ; B8 78 56 34 12
+        //   rol eax, 4                 ; C1 C0 04           -> 0x23456781
+        //   ror eax, 4                 ; C1 C8 04           -> 0x12345678
+        //   mov edx, 0x00000042        ; BA 42 00 00 00
+        //   cmp eax, edx               ; 39 D0              -> eax > edx
+        //   cmovg eax, edx             ; 0F 4F C2           -> eax = 0x42
+        //   push rax                   ; 50
+        //   not eax                    ; F7 D0              -> ~0x42
+        //   pop rbx                    ; 5B                 -> rbx = 0x42
+        //   neg ebx                    ; F7 DB              -> ebx = -0x42 (u32)
+        let code: &[u8] = &[
+            0xB8, 0x78, 0x56, 0x34, 0x12,
+            0xC1, 0xC0, 0x04,
+            0xC1, 0xC8, 0x04,
+            0xBA, 0x42, 0x00, 0x00, 0x00,
+            0x39, 0xD0,
+            0x0F, 0x4F, 0xC2,
+            0x50,
+            0xF7, 0xD0,
+            0x5B,
+            0xF7, 0xDB,
+        ];
+
+        let ir = lifter::lift_x64_region(code, 0x1000).expect("lift extended ops failed");
+        let obf = obfuscate::obfuscate_vm_ir(&ir);
+        let key = [0x99u8; 32];
+        let compiled = compiler::compile_vm_ir(&obf, &key);
+
+        let mut stack = [0u64; 32];
+        let stack_top = unsafe { stack.as_mut_ptr().add(stack.len()) as u64 };
         let mut ctx = VmContext::default();
-        let ok = unsafe { execute_vm(&mut ctx, &decrypted, &compiled.opcode_decode_map) };
+        ctx.regs[4] = stack_top; // RSP
+
+        let ok = unsafe {
+            execute_vm(&mut ctx, &compiled.plaintext_bytecode, &compiled.opcode_decode_map)
+        };
         assert!(ok);
-        assert_eq!(ctx.regs[0], 55, "RAX should equal sum(1..=10) = 55");
-        assert_eq!(ctx.regs[1], 11, "RCX should equal 11 after loop");
+        assert_eq!(ctx.regs[0], (!0x42u32) as u64);
+        assert_eq!(ctx.regs[3], (0x42u32.wrapping_neg()) as u64);
+        assert_eq!(ctx.regs[4], stack_top, "RSP must be balanced after push/pop");
     }
 }

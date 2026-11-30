@@ -4,6 +4,7 @@ members = [
     "crates/aegis-common",
     "crates/aegis-pe",
     "crates/aegis-vm",
+    "crates/aegis-vm-runtime",
     "crates/aegis-license",
     "crates/aegis-cli",
     "crates/aegis-sdk",

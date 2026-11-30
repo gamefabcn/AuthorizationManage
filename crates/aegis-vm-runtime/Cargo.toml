@@ -1,0 +1,10 @@
+[package]
+name = "aegis-vm-runtime"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+aegis-common = { path = "../aegis-common" }
