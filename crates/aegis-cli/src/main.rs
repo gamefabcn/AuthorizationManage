@@ -3,11 +3,12 @@ use aegis_license::{
     collect_local_hwid, collect_local_signals, current_unix_timestamp, decode_key_32, Hwid,
     LicensePayload, LicenseVerifier, SignedLicense, VendorKeyPair, LICENSE_VERSION,
 };
-use aegis_pe::{inspect_pe64, parse_pe64};
+use aegis_pe::{analyze_pe64_deep, parse_pe64, DeepPeReport, FindingSeverity};
 use aegis_vm::{compiler, lifter, obfuscate, scanner};
 use aegis_vm_runtime::{execute_win64_call, AvmPackage};
 use clap::{Parser, Subcommand};
 use rand::Rng;
+use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -25,10 +26,19 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Inspect a Windows x64 EXE/DLL (headers, sections, data directories, and AEGIS_VM markers)
+    /// Inspect a Windows x64 EXE/DLL (deep directories, entropy, compatibility findings, VM markers)
     Inspect {
         /// Path to the PE32+ EXE or DLL
         input: PathBuf,
+        /// Show detailed imported functions, exported symbols, TLS callbacks, and LoadConfig fields
+        #[arg(long)]
+        deep: bool,
+        /// Output full machine-readable JSON diagnostic report
+        #[arg(long)]
+        json: bool,
+        /// Optional file path to write JSON diagnostic report
+        #[arg(short, long)]
+        output: Option<PathBuf>,
     },
     /// Scan AEGIS_VM_START/END markers, lift x64 code to VM IR, optionally obfuscate, and emit .avm packages
     VmCompile {
@@ -155,7 +165,12 @@ enum LicenseAction {
 fn main() {
     let cli = Cli::parse();
     let res = match cli.command {
-        Commands::Inspect { input } => cmd_inspect(&input),
+        Commands::Inspect {
+            input,
+            deep,
+            json,
+            output,
+        } => cmd_inspect(&input, deep, json, output.as_deref()),
         Commands::VmCompile {
             input,
             obfuscate,
@@ -367,93 +382,202 @@ fn parse_u64_mask(s: &str) -> Result<u64, Box<dyn std::error::Error>> {
     }
 }
 
-fn cmd_inspect(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Serialize)]
+struct VmMarkerReport {
+    section: String,
+    code_rva: u32,
+    code_len: usize,
+    resume_rva: u32,
+}
+
+#[derive(Serialize)]
+struct FullInspectJsonReport {
+    file: String,
+    pe: DeepPeReport,
+    vm_markers: Vec<VmMarkerReport>,
+}
+
+fn cmd_inspect(
+    path: &PathBuf,
+    deep_view: bool,
+    as_json: bool,
+    output: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let raw = fs::read(path)?;
     let pe = parse_pe64(&raw)?;
-    let report = inspect_pe64(&pe);
+    let deep = analyze_pe64_deep(&pe);
 
-    println!("File: {}", path.display());
-    println!(
-        "Type: {} (PE32+ / x86-64)",
-        if report.is_dll { "DLL" } else { "EXE" }
-    );
-    println!("ImageBase:   {:#018x}", report.image_base);
-    println!("EntryPoint:  {:#010x}", report.entry_point_rva);
-    println!(
-        "Mitigations: ASLR={} NX={} CFG={}",
-        report.has_aslr, report.has_nx, report.has_cfg
-    );
-    println!(
-        "Directories: Export={} Import={} Resource={} Exception(.pdata)={} Reloc={} TLS={} LoadConfig={} DelayImport={}",
-        report.has_exports,
-        report.has_imports,
-        report.has_resources,
-        report.has_exceptions,
-        report.has_relocs,
-        report.has_tls,
-        report.has_load_config,
-        report.has_delay_imports
-    );
-    println!("Overlay:     {} bytes", report.overlay_size);
-    println!("\nSections ({}):", pe.sections.len());
-    for (idx, sec) in pe.sections.iter().enumerate() {
-        let r = if (sec.characteristics & aegis_pe::IMAGE_SCN_MEM_READ) != 0 {
-            'R'
-        } else {
-            '-'
-        };
-        let w = if (sec.characteristics & aegis_pe::IMAGE_SCN_MEM_WRITE) != 0 {
-            'W'
-        } else {
-            '-'
-        };
-        let x = if (sec.characteristics & aegis_pe::IMAGE_SCN_MEM_EXECUTE) != 0 {
-            'X'
-        } else {
-            '-'
-        };
-        println!(
-            "  [{:2}] {:<8} RVA={:#010x} VSize={:#010x} RawSize={:#010x} Perm={}{}{}",
-            idx,
-            sec.name_str(),
-            sec.virtual_address,
-            sec.virtual_size,
-            sec.size_of_raw_data,
-            r,
-            w,
-            x
-        );
-    }
-
-    let mut total_vm = 0usize;
+    let mut vm_markers = Vec::new();
     for (idx, sec) in pe.sections.iter().enumerate() {
         if !sec.is_executable() {
             continue;
         }
         let regions = scanner::scan_section_for_vm_regions(idx, sec.virtual_address, &sec.data);
-        for r in &regions {
-            total_vm += 1;
+        for r in regions {
+            vm_markers.push(VmMarkerReport {
+                section: sec.name_str(),
+                code_rva: r.code_rva,
+                code_len: r.code_len,
+                resume_rva: r.resume_rva,
+            });
+        }
+    }
+
+    if as_json || output.is_some() {
+        let full = FullInspectJsonReport {
+            file: path.display().to_string(),
+            pe: deep.clone(),
+            vm_markers,
+        };
+        let serialized = serde_json::to_string_pretty(&full)?;
+        if let Some(out_path) = output {
+            fs::write(out_path, format!("{}\n", serialized))?;
+            if !as_json {
+                println!(
+                    "Wrote deep PE32+ JSON diagnostic report ({} bytes) to {}",
+                    serialized.len(),
+                    out_path.display()
+                );
+                return Ok(());
+            }
+        }
+        if as_json {
+            println!("{}", serialized);
+            return Ok(());
+        }
+        return Ok(());
+    }
+
+    let s = &deep.summary;
+    println!("File: {}", path.display());
+    println!("Type: {} (PE32+ / x86-64)", if s.is_dll { "DLL" } else { "EXE" });
+    println!("ImageBase:   {:#018x}", s.image_base);
+    println!("EntryPoint:  {:#010x}", s.entry_point_rva);
+    println!("Mitigations: ASLR={} NX={} CFG={}", s.has_aslr, s.has_nx, s.has_cfg);
+    println!("Overlay:     {} bytes", s.overlay_size);
+
+    println!("\nSections ({}):", deep.sections.len());
+    for sec in &deep.sections {
+        println!(
+            "  [{:2}] {:<8} RVA={:#010x} VSize={:#010x} RawSize={:#010x} Perm={} Entropy={:.3}{}",
+            sec.index,
+            sec.name,
+            sec.virtual_address,
+            sec.virtual_size,
+            sec.raw_size,
+            sec.permissions,
+            sec.shannon_entropy,
+            if sec.is_rwx { " [RWX!]" } else { "" }
+        );
+    }
+
+    println!(
+        "\nImports: {} DLL(s), {} function(s)",
+        deep.imports.len(),
+        deep.total_imported_functions
+    );
+    for dll in &deep.imports {
+        println!("  - {} ({} imports)", dll.dll_name, dll.functions.len());
+        if deep_view {
+            for func in &dll.functions {
+                match (&func.name, func.ordinal) {
+                    (Some(name), _) => println!("      {}", name),
+                    (None, Some(ord)) => println!("      #{}", ord),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(ref exp) = deep.exports {
+        println!(
+            "\nExports: {} ({} functions, {} named, base={})",
+            exp.dll_name, exp.function_count, exp.named_count, exp.ordinal_base
+        );
+        if deep_view {
+            for sym in &exp.symbols {
+                let label = sym.name.as_deref().unwrap_or("<ordinal-only>");
+                if let Some(ref fwd) = sym.forwarder {
+                    println!("  [ord={:4}] {} -> FORWARD({})", sym.ordinal, label, fwd);
+                } else {
+                    println!("  [ord={:4}] {} @ RVA {:#010x}", sym.ordinal, label, sym.rva);
+                }
+            }
+        }
+    }
+
+    if let Some(ref rel) = deep.relocations {
+        println!(
+            "\nRelocations (.reloc): {} block(s), {} entries (DIR64={}, HIGHLOW={}, PAD={}, OTHER={})",
+            rel.block_count,
+            rel.total_entries,
+            rel.dir64_count,
+            rel.highlow_count,
+            rel.padding_count,
+            rel.other_count
+        );
+    }
+
+    if let Some(ref exc) = deep.exceptions {
+        println!(
+            "Exceptions (.pdata):  {} RUNTIME_FUNCTION entries (sorted={})",
+            exc.runtime_function_count, exc.is_sorted
+        );
+    }
+
+    if let Some(ref tls) = deep.tls {
+        println!(
+            "TLS Directory:        {} static callback(s), ZeroFill={} bytes",
+            tls.callback_vas.len(),
+            tls.size_of_zero_fill
+        );
+        if deep_view {
+            for (i, va) in tls.callback_vas.iter().enumerate() {
+                println!("  callback[{}] VA={:#018x}", i, va);
+            }
+        }
+    }
+
+    if let Some(ref lc) = deep.load_config {
+        println!(
+            "LoadConfig64:         size={}, SecurityCookie={:#018x}, GuardFlags={:#010x}, CFGFuncs={}",
+            lc.struct_size,
+            lc.security_cookie_va,
+            lc.guard_flags,
+            lc.guard_cf_function_count
+        );
+    }
+
+    if !deep.delay_imports.is_empty() {
+        println!("Delay Imports:        {} DLL(s)", deep.delay_imports.len());
+    }
+
+    if vm_markers.is_empty() {
+        println!("\nVM Markers: none found");
+    } else {
+        println!("\nVM Markers ({}):", vm_markers.len());
+        for (i, m) in vm_markers.iter().enumerate() {
             println!(
-                "  [VM Marker #{}] section={} code_rva={:#010x} code_len={} bytes resume_rva={:#010x}",
-                total_vm,
-                sec.name_str(),
-                r.code_rva,
-                r.code_len,
-                r.resume_rva
+                "  [VM #{}] section={} code_rva={:#010x} code_len={} bytes resume_rva={:#010x}",
+                i + 1,
+                m.section,
+                m.code_rva,
+                m.code_len,
+                m.resume_rva
             );
         }
     }
-    if total_vm == 0 {
-        println!("\nVM Markers: none found");
-    } else {
-        println!("\nVM Markers: {} region(s) detected", total_vm);
-    }
 
-    if let Some(rsrc) = aegis_pe::resource::rebuild_preserved_resources(&pe, 0x20000) {
-        println!("Preserved System Resources (.rsrc): {} bytes", rsrc.len());
-    }
-    if let Some(edata) = aegis_pe::export::relocate_export_directory(&pe, 0x30000) {
-        println!("Relocated Export Directory (.edata): {} bytes", edata.len());
+    if !deep.findings.is_empty() {
+        println!("\nDiagnostics ({}):", deep.findings.len());
+        for f in &deep.findings {
+            let tag = match f.severity {
+                FindingSeverity::Info => "INFO",
+                FindingSeverity::Warning => "WARN",
+                FindingSeverity::Critical => "CRIT",
+            };
+            println!("  [{}] {}: {}", tag, f.code, f.message);
+        }
     }
 
     Ok(())
