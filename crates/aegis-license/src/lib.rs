@@ -1,0 +1,159 @@
+pub mod ffi;
+pub mod format;
+pub mod hwid;
+pub mod verifier;
+
+pub use format::{CodecError, LicensePayload, SignedLicense, LICENSE_VERSION};
+pub use hwid::{collect_local_hwid, collect_local_signals, HardwareSignals, Hwid};
+pub use verifier::{
+    current_unix_timestamp, decode_key_32, LicenseError, LicenseVerifier, VendorKeyPair,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_payload(hwid: Option<[u8; 32]>) -> LicensePayload {
+        LicensePayload {
+            version: LICENSE_VERSION,
+            license_id: 10001,
+            product_id: "com.acme.studio.x64".to_owned(),
+            licensee: "Alice <alice@acme.com>".to_owned(),
+            issued_at: 1_700_000_000,
+            not_before: 1_700_000_000,
+            expires_at: 1_731_536_000,
+            max_seats: 5,
+            features: 0b1011,
+            hwid,
+            metadata: vec![("tier".to_owned(), "enterprise".to_owned())],
+        }
+    }
+
+    #[test]
+    fn test_issue_armor_and_verify_ok() {
+        let kp = VendorKeyPair::generate();
+        let hw = Hwid::from_signals(&HardwareSignals {
+            cpu_vendor: "GenuineIntel".into(),
+            cpu_brand: "Xeon".into(),
+            machine_id: "unit-test-guid-1".into(),
+            hostname: "workstation-1".into(),
+        });
+
+        let signed = kp.issue(sample_payload(Some(hw.0))).expect("issue failed");
+        let armored = signed.to_armored();
+        assert!(armored.contains("BEGIN AEGIS LICENSE"));
+
+        let verified = LicenseVerifier::new(kp.public_key_bytes(), "com.acme.studio.x64")
+            .with_expected_hwid(hw)
+            .with_current_time(1_710_000_000)
+            .with_last_seen_time(1_709_000_000)
+            .require_features(0b0011)
+            .verify_armored(&armored)
+            .expect("verify failed");
+
+        assert_eq!(verified.license_id, 10001);
+        assert_eq!(verified.max_seats, 5);
+        assert!(verified.has_features(0b1001));
+        assert_eq!(verified.remaining_seconds(1_710_000_000), Some(21_536_000));
+    }
+
+    #[test]
+    fn test_tampered_payload_rejected() {
+        let kp = VendorKeyPair::generate();
+        let signed = kp.issue(sample_payload(None)).unwrap();
+        let mut raw = signed.to_bytes();
+        // Flip 1 bit inside payload_bytes (after 8-byte header)
+        raw[12] ^= 0x01;
+
+        let err = LicenseVerifier::new(kp.public_key_bytes(), "com.acme.studio.x64")
+            .with_current_time(1_710_000_000)
+            .verify_bytes(&raw)
+            .unwrap_err();
+        assert_eq!(err, LicenseError::InvalidSignature);
+    }
+
+    #[test]
+    fn test_expiration_rollback_hwid_revocation_and_features() {
+        let kp = VendorKeyPair::generate();
+        let hw_good = Hwid::from_signals(&HardwareSignals {
+            cpu_vendor: "AuthenticAMD".into(),
+            cpu_brand: "EPYC".into(),
+            machine_id: "machine-A".into(),
+            hostname: "host-A".into(),
+        });
+        let hw_other = Hwid::from_signals(&HardwareSignals {
+            cpu_vendor: "AuthenticAMD".into(),
+            cpu_brand: "EPYC".into(),
+            machine_id: "machine-B".into(),
+            hostname: "host-B".into(),
+        });
+
+        let signed = kp.issue(sample_payload(Some(hw_good.0))).unwrap();
+        let pk = kp.public_key_bytes();
+
+        // Expired
+        assert!(matches!(
+            LicenseVerifier::new(pk, "com.acme.studio.x64")
+                .with_expected_hwid(hw_good)
+                .with_current_time(1_800_000_000)
+                .verify_signed(&signed),
+            Err(LicenseError::Expired { .. })
+        ));
+
+        // Clock rollback
+        assert!(matches!(
+            LicenseVerifier::new(pk, "com.acme.studio.x64")
+                .with_expected_hwid(hw_good)
+                .with_current_time(1_710_000_000)
+                .with_last_seen_time(1_710_000_500)
+                .verify_signed(&signed),
+            Err(LicenseError::ClockRollback { .. })
+        ));
+
+        // HWID mismatch
+        assert_eq!(
+            LicenseVerifier::new(pk, "com.acme.studio.x64")
+                .with_expected_hwid(hw_other)
+                .with_current_time(1_710_000_000)
+                .verify_signed(&signed),
+            Err(LicenseError::HwidMismatch)
+        );
+
+        // Revoked
+        assert_eq!(
+            LicenseVerifier::new(pk, "com.acme.studio.x64")
+                .with_expected_hwid(hw_good)
+                .with_current_time(1_710_000_000)
+                .with_revoked_ids([10001])
+                .verify_signed(&signed),
+            Err(LicenseError::Revoked { license_id: 10001 })
+        );
+
+        // Missing feature bit
+        assert!(matches!(
+            LicenseVerifier::new(pk, "com.acme.studio.x64")
+                .with_expected_hwid(hw_good)
+                .with_current_time(1_710_000_000)
+                .require_features(0b0100)
+                .verify_signed(&signed),
+            Err(LicenseError::MissingFeatures { .. })
+        ));
+
+        // Wrong product
+        assert!(matches!(
+            LicenseVerifier::new(pk, "com.other.app")
+                .with_expected_hwid(hw_good)
+                .with_current_time(1_710_000_000)
+                .verify_signed(&signed),
+            Err(LicenseError::ProductMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn test_hwid_hex_roundtrip_and_local_collection() {
+        let local = collect_local_hwid();
+        let text = local.to_display_string();
+        let parsed = Hwid::parse_hex(&text).expect("parse_hex failed");
+        assert_eq!(parsed, local);
+    }
+}

@@ -1,17 +1,21 @@
 use aegis_common::crypto::chacha20_apply;
+use aegis_license::{
+    collect_local_hwid, collect_local_signals, current_unix_timestamp, decode_key_32, Hwid,
+    LicensePayload, LicenseVerifier, SignedLicense, VendorKeyPair, LICENSE_VERSION,
+};
 use aegis_pe::{inspect_pe64, parse_pe64};
 use aegis_vm::{compiler, lifter, scanner};
 use clap::{Parser, Subcommand};
 use rand::Rng;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process;
 
 #[derive(Parser)]
 #[command(
     name = "aegis-pack",
     version,
-    about = "Rust PE32+ analyzer & L3 VM bytecode compiler prototype"
+    about = "Rust x64 PE32+ analyzer, L3 VM bytecode compiler, and Ed25519 Authorization Manager"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -29,9 +33,95 @@ enum Commands {
     VmCompile {
         /// Path to the PE32+ EXE or DLL compiled with aegis-sdk markers
         input: PathBuf,
-        /// Optional output path to write serialized VM bytecode report
+        /// Optional output path to write serialized VM bytecode
         #[arg(short, long)]
         output: Option<PathBuf>,
+    },
+    /// Manage Ed25519 vendor keys, machine HWIDs, and software licenses
+    License {
+        #[command(subcommand)]
+        action: LicenseAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum LicenseAction {
+    /// Generate a new Ed25519 vendor keypair (private + public keys)
+    Keygen {
+        /// Directory where vendor_private.key and vendor_public.key will be saved
+        #[arg(short, long, default_value = ".")]
+        out_dir: PathBuf,
+    },
+    /// Compute and display the local machine's SHA-256 hardware fingerprint (HWID)
+    Hwid {
+        /// Also print raw collected hardware signal fields
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Issue a signed armored license file
+    Issue {
+        /// Path to vendor private key file (or raw base64/hex key string)
+        #[arg(long)]
+        private_key: String,
+        /// Unique numeric license ID (used for tracking and revocation)
+        #[arg(long, default_value_t = 1)]
+        id: u64,
+        /// Product identifier string (e.g. com.acme.app.x64)
+        #[arg(long)]
+        product: String,
+        /// Customer / licensee name or email
+        #[arg(long)]
+        licensee: String,
+        /// Validity period in days (ignored when --perpetual is set)
+        #[arg(long, default_value_t = 365)]
+        days: u64,
+        /// Issue a perpetual (non-expiring) license
+        #[arg(long)]
+        perpetual: bool,
+        /// Maximum seat quota
+        #[arg(long, default_value_t = 1)]
+        seats: u32,
+        /// Feature bitmask in decimal or 0x hex (e.g. 0x0F)
+        #[arg(long, default_value = "0x1")]
+        features: String,
+        /// Optional HWID hex string to lock this license to a specific machine
+        #[arg(long)]
+        hwid: Option<String>,
+        /// Optional metadata pairs in key=value format (repeatable)
+        #[arg(long = "meta")]
+        metadata: Vec<String>,
+        /// Output license file path
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Verify a signed license file against public key, product ID, HWID, and feature flags
+    Verify {
+        /// Path to vendor public key file (or raw base64/hex key string)
+        #[arg(long)]
+        public_key: String,
+        /// Expected product identifier string
+        #[arg(long)]
+        product: String,
+        /// Path to armored license file
+        #[arg(short, long)]
+        license: PathBuf,
+        /// Optional override HWID hex (defaults to local machine HWID if license is HWID-bound)
+        #[arg(long)]
+        hwid: Option<String>,
+        /// Required feature bitmask in decimal or 0x hex (e.g. 0x03)
+        #[arg(long, default_value = "0")]
+        require_features: String,
+        /// Comma-separated revoked license IDs (e.g. 1001,1002)
+        #[arg(long, default_value = "")]
+        revoked: String,
+        /// Persisted high-water Unix timestamp to detect system clock rollback
+        #[arg(long)]
+        last_seen: Option<u64>,
+    },
+    /// Decode and display fields of an armored license file (signature unverified unless verified)
+    Inspect {
+        /// Path to armored license file
+        license: PathBuf,
     },
 }
 
@@ -40,11 +130,200 @@ fn main() {
     let res = match cli.command {
         Commands::Inspect { input } => cmd_inspect(&input),
         Commands::VmCompile { input, output } => cmd_vm_compile(&input, output.as_deref()),
+        Commands::License { action } => cmd_license(action),
     };
 
     if let Err(err) = res {
         eprintln!("error: {}", err);
         process::exit(1);
+    }
+}
+
+fn cmd_license(action: LicenseAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        LicenseAction::Keygen { out_dir } => {
+            fs::create_dir_all(&out_dir)?;
+            let kp = VendorKeyPair::generate();
+            let priv_path = out_dir.join("vendor_private.key");
+            let pub_path = out_dir.join("vendor_public.key");
+
+            fs::write(&priv_path, format!("{}\n", kp.private_key_base64()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o600))?;
+            }
+            fs::write(&pub_path, format!("{}\n", kp.public_key_base64()))?;
+
+            println!("Generated Ed25519 vendor keypair:");
+            println!("  Private key (KEEP SECRET): {}", priv_path.display());
+            println!("  Public key  (embed in app): {}", pub_path.display());
+            println!("  Public key (Base64): {}", kp.public_key_base64());
+            print!("  C/Rust bytes: [");
+            for (i, b) in kp.public_key_bytes().iter().enumerate() {
+                if i > 0 {
+                    print!(", ");
+                }
+                print!("0x{:02x}", b);
+            }
+            println!("]");
+        }
+        LicenseAction::Hwid { verbose } => {
+            if verbose {
+                let sig = collect_local_signals();
+                println!("CPU Vendor: {}", sig.cpu_vendor);
+                println!("CPU Brand:  {}", sig.cpu_brand);
+                println!("Machine ID: {}", sig.machine_id);
+                println!("Hostname:   {}", sig.hostname);
+            }
+            let hwid = collect_local_hwid();
+            println!("HWID: {}", hwid);
+        }
+        LicenseAction::Issue {
+            private_key,
+            id,
+            product,
+            licensee,
+            days,
+            perpetual,
+            seats,
+            features,
+            hwid,
+            metadata,
+            output,
+        } => {
+            let key_bytes = load_key_32(&private_key)?;
+            let kp = VendorKeyPair::from_private_bytes(&key_bytes);
+            let now = current_unix_timestamp();
+            let expires_at = if perpetual {
+                0
+            } else {
+                now.saturating_add(days.saturating_mul(86_400))
+            };
+            let feat_mask = parse_u64_mask(&features)?;
+            let bound_hwid = match hwid {
+                Some(h) => Some(Hwid::parse_hex(&h)?.0),
+                None => None,
+            };
+            let mut meta_pairs = Vec::new();
+            for item in metadata {
+                let Some((k, v)) = item.split_once('=') else {
+                    return Err(format!("invalid --meta '{}' (expected key=value)", item).into());
+                };
+                meta_pairs.push((k.to_owned(), v.to_owned()));
+            }
+
+            let payload = LicensePayload {
+                version: LICENSE_VERSION,
+                license_id: id,
+                product_id: product,
+                licensee,
+                issued_at: now,
+                not_before: now,
+                expires_at,
+                max_seats: seats,
+                features: feat_mask,
+                hwid: bound_hwid,
+                metadata: meta_pairs,
+            };
+
+            let signed = kp.issue(payload)?;
+            let armored = signed.to_armored();
+            fs::write(&output, armored)?;
+            println!(
+                "Issued signed license #{} -> {} ({} bytes)",
+                id,
+                output.display(),
+                signed.to_bytes().len()
+            );
+        }
+        LicenseAction::Verify {
+            public_key,
+            product,
+            license,
+            hwid,
+            require_features,
+            revoked,
+            last_seen,
+        } => {
+            let pk_bytes = load_key_32(&public_key)?;
+            let armored = fs::read_to_string(&license)?;
+            let req_mask = parse_u64_mask(&require_features)?;
+
+            let mut verifier = LicenseVerifier::new(pk_bytes, product).require_features(req_mask);
+            if let Some(h) = hwid {
+                verifier = verifier.with_expected_hwid(Hwid::parse_hex(&h)?);
+            }
+            if let Some(ts) = last_seen {
+                verifier = verifier.with_last_seen_time(ts);
+            }
+            if !revoked.trim().is_empty() {
+                let mut ids = Vec::new();
+                for part in revoked.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        ids.push(t.parse::<u64>()?);
+                    }
+                }
+                verifier = verifier.with_revoked_ids(ids);
+            }
+
+            let payload = verifier.verify_armored(&armored)?;
+            println!("VALID LICENSE (Ed25519 signature verified)");
+            print_license_payload(&payload);
+        }
+        LicenseAction::Inspect { license } => {
+            let armored = fs::read_to_string(&license)?;
+            let signed = SignedLicense::from_armored(&armored)?;
+            println!("License File: {} (WARNING: signature NOT verified in inspect mode)", license.display());
+            print_license_payload(&signed.payload);
+        }
+    }
+    Ok(())
+}
+
+fn print_license_payload(p: &LicensePayload) {
+    println!("  Version:    {}", p.version);
+    println!("  License ID: {}", p.license_id);
+    println!("  Product ID: {}", p.product_id);
+    println!("  Licensee:   {}", p.licensee);
+    println!("  Issued At:  {} (unix)", p.issued_at);
+    println!("  Not Before: {} (unix)", p.not_before);
+    if p.is_perpetual() {
+        println!("  Expires At: PERPETUAL");
+    } else {
+        println!("  Expires At: {} (unix)", p.expires_at);
+    }
+    println!("  Max Seats:  {}", p.max_seats);
+    println!("  Features:   {:#018x}", p.features);
+    match p.hwid {
+        Some(hw) => println!("  HWID Bound: {}", Hwid(hw)),
+        None => println!("  HWID Bound: none (floating)"),
+    }
+    if !p.metadata.is_empty() {
+        println!("  Metadata:");
+        for (k, v) in &p.metadata {
+            println!("    {} = {}", k, v);
+        }
+    }
+}
+
+fn load_key_32(arg: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    let p = Path::new(arg);
+    let content = if p.is_file() {
+        fs::read_to_string(p)?
+    } else {
+        arg.to_owned()
+    };
+    Ok(decode_key_32(&content)?)
+}
+
+fn parse_u64_mask(s: &str) -> Result<u64, Box<dyn std::error::Error>> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Ok(u64::from_str_radix(hex, 16)?)
+    } else {
+        Ok(t.parse::<u64>()?)
     }
 }
 
@@ -142,7 +421,7 @@ fn cmd_inspect(path: &PathBuf) -> Result<(), Box<dyn std::error::Error>> {
 
 fn cmd_vm_compile(
     path: &PathBuf,
-    output: Option<&std::path::Path>,
+    output: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let raw = fs::read(path)?;
     let pe = parse_pe64(&raw)?;
@@ -163,7 +442,6 @@ fn cmd_vm_compile(
             match lifter::lift_x64_region(code, r.code_rva as u64) {
                 Ok(ir) => {
                     let block = compiler::compile_vm_ir(&ir, &master_key);
-                    // Round-trip sanity verification
                     let mut decrypted = block.encrypted_bytecode.clone();
                     chacha20_apply(&master_key, &block.nonce, 1, &mut decrypted);
                     assert_eq!(decrypted, block.plaintext_bytecode);
