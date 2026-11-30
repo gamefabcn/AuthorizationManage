@@ -1,0 +1,9 @@
+target/
+.git/
+tests/fixtures/bin/
+**/*.exe
+**/*.dll
+**/*.db
+*.key
+*.lic
+*.crl

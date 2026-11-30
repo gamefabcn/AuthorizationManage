@@ -1,0 +1,19 @@
+services:
+  aegis-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aegis-auth-server
+    restart: unless-stopped
+    ports:
+      - "${AEGIS_PORT:-8080}:8080"
+    environment:
+      AEGIS_BIND: "0.0.0.0:8080"
+      AEGIS_DB: "/data/aegis_auth.db"
+      AEGIS_PRIVATE_KEY: "/data/vendor_private.key"
+      AEGIS_ADMIN_TOKEN: "${AEGIS_ADMIN_TOKEN:?Set AEGIS_ADMIN_TOKEN in .env}"
+    volumes:
+      - aegis_data:/data
+
+volumes:
+  aegis_data:

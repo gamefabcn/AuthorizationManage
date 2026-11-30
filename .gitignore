@@ -1,5 +1,11 @@
 /target
+/dist
 Cargo.lock
+.env
+*.db
+*.key
+*.lic
+*.crl
 tests/fixtures/bin/
 **/*.exe
 **/*.dll

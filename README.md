@@ -50,3 +50,19 @@ cargo run -p aegis-cli -- license verify --public-key /tmp/keys/vendor_public.ke
 - `GET /api/v1/admin/licenses` / `GET /api/v1/admin/licenses/:id` (`Bearer` auth) — List & inspect licenses, active seats, and audit logs
 - `POST /api/v1/admin/licenses/:id/revoke` (`Bearer` auth) — Revoke license & bump CRL sequence
 - `DELETE /api/v1/admin/licenses/:id/activations/:hwid` (`Bearer` auth) — Admin unbind device seat
+
+## Docker One-Command Deployment
+
+```bash
+cp .env.example .env
+# Edit .env and set a strong AEGIS_ADMIN_TOKEN
+docker compose up -d --build
+# Open http://<server-ip>:8080/ for the Web Admin Console
+```
+
+## Windows x64 C/C++ Integration Bundle
+
+```bash
+# Cross-compile aegis_license.dll, aegis_vm_runtime.dll, and win64_client.exe into dist/win64/
+bash examples/win64-client/build_win64.sh
+```
